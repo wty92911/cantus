@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::schema::{CantusManifest, SUPPORTED_MANIFEST_VERSION};
+use crate::schema::{CantusManifest, ContractDef, SUPPORTED_MANIFEST_VERSION};
 
 /// Directed dependency edge observed between a module and a dependency package.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -40,6 +40,8 @@ pub struct RepoSnapshot {
     pub module_edges: Vec<ModuleEdge>,
     /// Source files scanned for symbol-level `[[import_rule]]` compliance.
     pub source_files: Vec<SourceFile>,
+    /// Contract markdown contents keyed by normalized relative path for doc quality checks.
+    pub contract_docs: BTreeMap<String, String>,
     /// Changed file paths (from `git diff` / working tree) for impact & unmapped detection.
     pub changed_files: Vec<String>,
 }
@@ -60,6 +62,10 @@ pub enum ViolationKind {
     DuplicateTopicOwner,
     /// Duplicate contract ID.
     DuplicateContractId,
+    /// Contract `parent` or `depends_on` references an unknown contract ID.
+    UnknownContractRef,
+    /// Contract `parent` / `depends_on` graph contains a cycle.
+    ContractCycle,
     /// Duplicate module name.
     DuplicateModuleName,
     /// `allow_deps` or a workspace dependency edge references an undeclared module.
@@ -70,6 +76,12 @@ pub enum ViolationKind {
     ModuleCycle,
     /// Source file or manifest imports a symbol outside `allowed_paths`.
     ForbiddenImport,
+    /// Live contract document exceeds soft line threshold (consider splitting into child contracts).
+    DocTooLong,
+    /// Live contract document embeds a large non-diagram code block (pseudocode smell).
+    DocPseudocodeBlock,
+    /// Live contract document still contains `TODO` or `TBD` placeholders.
+    DocPlaceholder,
     /// Changed file inside `watch_roots` is not governed by any contract.
     UnmappedChange,
 }
@@ -95,8 +107,12 @@ pub struct CheckSummary {
     pub error_count: usize,
     /// Total warnings.
     pub warning_count: usize,
-    /// Number of affected contracts for the current diff.
+    /// Number of directly affected contracts for the current diff.
     pub affected_contract_count: usize,
+    /// Number of ancestor contracts pulled in by child contract changes.
+    pub ancestor_contract_count: usize,
+    /// Number of downstream contracts needing recheck because an upstream/parent contract changed.
+    pub needs_recheck_count: usize,
     /// Number of unmapped changed files under `watch_roots`.
     pub unmapped_change_count: usize,
 }
@@ -108,10 +124,16 @@ pub struct CheckReport {
     pub ok: bool,
     /// Hard structural, topology, or import violations (exit code 1).
     pub errors: Vec<Violation>,
-    /// Non-fatal warnings.
+    /// Non-fatal quality signals (e.g. doc length or pseudocode warnings).
     pub warnings: Vec<Violation>,
-    /// Contracts impacted by `changed_files`.
+    /// Contracts directly impacted by `changed_files`.
     pub affected_contracts: Vec<String>,
+    /// Ancestor contracts above `affected_contracts` via `parent`.
+    #[serde(default)]
+    pub ancestor_contracts: Vec<String>,
+    /// Child or dependent contracts that should be re-checked because a parent/upstream contract doc changed.
+    #[serde(default)]
+    pub needs_recheck: Vec<String>,
     /// Changed files under `watch_roots` matching no contract (exit code 2 under `--strict`).
     pub unmapped_changes: Vec<String>,
     /// Summary counters.
@@ -158,7 +180,7 @@ pub fn path_matches_pattern(target_path: &str, pattern: &str) -> bool {
 /// Validate a manifest against an in-memory repository snapshot.
 pub fn validate_repo(manifest: &CantusManifest, snapshot: &RepoSnapshot) -> CheckReport {
     let mut errors = Vec::new();
-    let warnings = Vec::new();
+    let mut warnings = Vec::new();
 
     if manifest.version != SUPPORTED_MANIFEST_VERSION {
         errors.push(Violation {
@@ -195,13 +217,16 @@ pub fn validate_repo(manifest: &CantusManifest, snapshot: &RepoSnapshot) -> Chec
         check_bound_path(root, "project.watch_roots", snapshot, &mut errors, true);
     }
 
-    // 2. Validate declared topics, unique contract IDs, topic ownership, and contract paths.
+    // 2. Validate declared topics, unique contract IDs, topic ownership, contract paths, and doc quality.
     let declared_topics: HashSet<&str> = manifest.topic.iter().map(|t| t.id.as_str()).collect();
-    let mut seen_contracts: HashSet<&str> = HashSet::new();
+    let mut contracts_by_id: BTreeMap<&str, &ContractDef> = BTreeMap::new();
     let mut topic_owners: HashMap<&str, &str> = HashMap::new();
 
     for contract in &manifest.contract {
-        if !seen_contracts.insert(contract.id.as_str()) {
+        if contracts_by_id
+            .insert(contract.id.as_str(), contract)
+            .is_some()
+        {
             errors.push(Violation {
                 kind: ViolationKind::DuplicateContractId,
                 subject: contract.id.clone(),
@@ -210,7 +235,6 @@ pub fn validate_repo(manifest: &CantusManifest, snapshot: &RepoSnapshot) -> Chec
             });
         }
 
-        // Validate RAW contract doc path BEFORE normalization so `/etc/passwd` is rejected.
         if has_forbidden_path_syntax(&contract.path) || contract.path.ends_with('/') {
             errors.push(Violation {
                 kind: ViolationKind::InvalidPathPattern,
@@ -233,10 +257,18 @@ pub fn validate_repo(manifest: &CantusManifest, snapshot: &RepoSnapshot) -> Chec
                     ),
                     location: Some(doc_path),
                 });
+            } else if let Some(doc_content) = snapshot.contract_docs.get(&doc_path) {
+                lint_contract_doc(
+                    contract,
+                    &doc_path,
+                    doc_content,
+                    manifest.project.max_doc_lines,
+                    manifest.project.max_code_block_lines,
+                    &mut warnings,
+                );
             }
         }
 
-        // Topic declarations and unique owner enforcement.
         for topic_id in &contract.owns {
             if !declared_topics.contains(topic_id.as_str()) {
                 errors.push(Violation {
@@ -261,11 +293,13 @@ pub fn validate_repo(manifest: &CantusManifest, snapshot: &RepoSnapshot) -> Chec
             }
         }
 
-        // Bound code paths must be exact files or `/` directories and physically exist.
         for bound in &contract.paths {
             check_bound_path(bound, &contract.id, snapshot, &mut errors, false);
         }
     }
+
+    // 2b. Validate contract hierarchy (`parent` & `depends_on` existence + acyclicity).
+    validate_contract_graph(&manifest.contract, &contracts_by_id, &mut errors);
 
     // 3. Validate modules, allow_deps, cycles, and observed dependency edges.
     let mut modules_by_name: BTreeMap<&str, &crate::schema::ModuleDef> = BTreeMap::new();
@@ -309,8 +343,7 @@ pub fn validate_repo(manifest: &CantusManifest, snapshot: &RepoSnapshot) -> Chec
         }
     }
 
-    // Check observed module edges against BOTH `allow_deps` AND `[[import_rule]]`
-    // (closing the Cargo.toml unused/renamed dependency loophole).
+    // Check observed module edges against BOTH `allow_deps` AND `[[import_rule]]`.
     for edge in &snapshot.module_edges {
         let edge_via = normalize_rel_path(&edge.via);
 
@@ -342,8 +375,6 @@ pub fn validate_repo(manifest: &CantusManifest, snapshot: &RepoSnapshot) -> Chec
             }
         }
 
-        // Enforce symbol-level `[[import_rule]]` on resolved package dependencies too
-        // (normalize `-` vs `_` so Rust crate names like `async-openai` match `async_openai`).
         let normalized_dep = edge.to_module.replace('-', "_");
         for rule in &manifest.import_rule {
             let is_allowed = rule
@@ -370,7 +401,6 @@ pub fn validate_repo(manifest: &CantusManifest, snapshot: &RepoSnapshot) -> Chec
         }
     }
 
-    // Scan source files for symbol-level `[[import_rule]]` compliance.
     for src in &snapshot.source_files {
         let norm_path = normalize_rel_path(&src.path);
         let imported = scan_imported_symbols(&src.content);
@@ -401,8 +431,13 @@ pub fn validate_repo(manifest: &CantusManifest, snapshot: &RepoSnapshot) -> Chec
         }
     }
 
-    // 5. Compute diff impact (affected_contracts + unmapped_changes under watch_roots).
+    // 5. Compute bidirectional diff impact:
+    //    - affected_contracts: contracts whose doc or bound paths changed
+    //    - ancestor_contracts: parent chain above affected_contracts
+    //    - needs_recheck: child or dependent contracts whose parent/upstream contract doc changed
+    //    - unmapped_changes: changed files under watch_roots hitting no contract
     let mut affected_set: BTreeSet<String> = BTreeSet::new();
+    let mut doc_changed_ids: BTreeSet<String> = BTreeSet::new();
     let mut unmapped_set: BTreeSet<String> = BTreeSet::new();
 
     for raw_changed in &snapshot.changed_files {
@@ -417,6 +452,9 @@ pub fn validate_repo(manifest: &CantusManifest, snapshot: &RepoSnapshot) -> Chec
                 .paths
                 .iter()
                 .any(|p| path_matches_pattern(&changed, p));
+            if doc_matches {
+                doc_changed_ids.insert(contract.id.clone());
+            }
             if doc_matches || bound_matches {
                 affected_set.insert(contract.id.clone());
                 matched_any = true;
@@ -434,12 +472,68 @@ pub fn validate_repo(manifest: &CantusManifest, snapshot: &RepoSnapshot) -> Chec
         }
     }
 
+    let mut ancestor_set: BTreeSet<String> = BTreeSet::new();
+    for id in &affected_set {
+        let mut cur = contracts_by_id
+            .get(id.as_str())
+            .and_then(|c| c.parent.as_deref());
+        let mut visited: HashSet<&str> = HashSet::new();
+        while let Some(parent_id) = cur {
+            if !visited.insert(parent_id) {
+                break;
+            }
+            if !affected_set.contains(parent_id) && contracts_by_id.contains_key(parent_id) {
+                ancestor_set.insert(parent_id.to_string());
+            }
+            cur = contracts_by_id
+                .get(parent_id)
+                .and_then(|c| c.parent.as_deref());
+        }
+    }
+
+    // Reverse graph: upstream_id -> downstream contract IDs (children + dependents).
+    let mut reverse_edges: HashMap<&str, Vec<&str>> = HashMap::new();
+    for contract in &manifest.contract {
+        if let Some(parent_id) = contract.parent.as_deref() {
+            reverse_edges
+                .entry(parent_id)
+                .or_default()
+                .push(contract.id.as_str());
+        }
+        for dep_id in &contract.depends_on {
+            reverse_edges
+                .entry(dep_id.as_str())
+                .or_default()
+                .push(contract.id.as_str());
+        }
+    }
+
+    let mut needs_recheck_set: BTreeSet<String> = BTreeSet::new();
+    let mut queue: Vec<&str> = doc_changed_ids.iter().map(String::as_str).collect();
+    let mut seen_recheck: HashSet<&str> = queue.iter().copied().collect();
+    while let Some(upstream) = queue.pop() {
+        if let Some(downstreams) = reverse_edges.get(upstream) {
+            for &child in downstreams {
+                if seen_recheck.insert(child) {
+                    if !doc_changed_ids.contains(child) {
+                        needs_recheck_set.insert(child.to_string());
+                    }
+                    queue.push(child);
+                }
+            }
+        }
+    }
+
     let affected_contracts: Vec<String> = affected_set.into_iter().collect();
+    let ancestor_contracts: Vec<String> = ancestor_set.into_iter().collect();
+    let needs_recheck: Vec<String> = needs_recheck_set.into_iter().collect();
     let unmapped_changes: Vec<String> = unmapped_set.into_iter().collect();
     let summary = CheckSummary {
         error_count: errors.len(),
         warning_count: warnings.len(),
         affected_contract_count: affected_contracts.len(),
+        ancestor_contract_count: ancestor_contracts.len(),
+        needs_recheck_count: needs_recheck.len(),
         unmapped_change_count: unmapped_changes.len(),
     };
 
@@ -448,9 +542,222 @@ pub fn validate_repo(manifest: &CantusManifest, snapshot: &RepoSnapshot) -> Chec
         errors,
         warnings,
         affected_contracts,
+        ancestor_contracts,
+        needs_recheck,
         unmapped_changes,
         summary,
     }
+}
+
+fn validate_contract_graph(
+    contracts: &[ContractDef],
+    contracts_by_id: &BTreeMap<&str, &ContractDef>,
+    errors: &mut Vec<Violation>,
+) {
+    for contract in contracts {
+        if let Some(parent_id) = contract.parent.as_deref() {
+            if parent_id == contract.id {
+                errors.push(Violation {
+                    kind: ViolationKind::ContractCycle,
+                    subject: contract.id.clone(),
+                    message: format!("contract `{}` cannot be its own parent", contract.id),
+                    location: Some("cantus.toml".to_string()),
+                });
+            } else if !contracts_by_id.contains_key(parent_id) {
+                errors.push(Violation {
+                    kind: ViolationKind::UnknownContractRef,
+                    subject: contract.id.clone(),
+                    message: format!(
+                        "contract `{}` references unknown parent `{parent_id}`",
+                        contract.id
+                    ),
+                    location: Some("cantus.toml".to_string()),
+                });
+            }
+        }
+
+        for dep_id in &contract.depends_on {
+            if dep_id == &contract.id {
+                errors.push(Violation {
+                    kind: ViolationKind::ContractCycle,
+                    subject: contract.id.clone(),
+                    message: format!("contract `{}` cannot depend on itself", contract.id),
+                    location: Some("cantus.toml".to_string()),
+                });
+            } else if !contracts_by_id.contains_key(dep_id.as_str()) {
+                errors.push(Violation {
+                    kind: ViolationKind::UnknownContractRef,
+                    subject: contract.id.clone(),
+                    message: format!(
+                        "contract `{}` references unknown depends_on contract `{dep_id}`",
+                        contract.id
+                    ),
+                    location: Some("cantus.toml".to_string()),
+                });
+            }
+        }
+    }
+
+    // Detect cycles across combined parent + depends_on edges.
+    let mut state: HashMap<&str, u8> = HashMap::new();
+    let mut reported: HashSet<String> = HashSet::new();
+    for &id in contracts_by_id.keys() {
+        if state.get(id).copied().unwrap_or(0) == 0 {
+            let mut stack = Vec::new();
+            dfs_contract_cycle(
+                id,
+                contracts_by_id,
+                &mut state,
+                &mut stack,
+                &mut reported,
+                errors,
+            );
+        }
+    }
+}
+
+fn dfs_contract_cycle<'a>(
+    node: &'a str,
+    contracts: &BTreeMap<&'a str, &'a ContractDef>,
+    state: &mut HashMap<&'a str, u8>,
+    stack: &mut Vec<&'a str>,
+    reported: &mut HashSet<String>,
+    errors: &mut Vec<Violation>,
+) {
+    state.insert(node, 1);
+    stack.push(node);
+
+    if let Some(def) = contracts.get(node) {
+        let mut neighbors: Vec<&'a str> = Vec::new();
+        if let Some(parent) = def.parent.as_deref()
+            && parent != node
+            && contracts.contains_key(parent)
+        {
+            neighbors.push(parent);
+        }
+        for dep in &def.depends_on {
+            if dep.as_str() != node && contracts.contains_key(dep.as_str()) {
+                neighbors.push(dep.as_str());
+            }
+        }
+
+        for next in neighbors {
+            match state.get(next).copied().unwrap_or(0) {
+                0 => dfs_contract_cycle(next, contracts, state, stack, reported, errors),
+                1 => {
+                    if let Some(pos) = stack.iter().position(|&n| n == next) {
+                        let mut cycle: Vec<&str> = stack[pos..].to_vec();
+                        cycle.push(next);
+                        let key = cycle.join(" -> ");
+                        if reported.insert(key.clone()) {
+                            errors.push(Violation {
+                                kind: ViolationKind::ContractCycle,
+                                subject: node.to_string(),
+                                message: format!("cyclic contract relationship detected: {key}"),
+                                location: Some("cantus.toml".to_string()),
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    stack.pop();
+    state.insert(node, 2);
+}
+
+fn lint_contract_doc(
+    contract: &ContractDef,
+    doc_path: &str,
+    content: &str,
+    max_doc_lines: usize,
+    max_code_block_lines: usize,
+    warnings: &mut Vec<Violation>,
+) {
+    let total_lines = content.lines().count();
+    if max_doc_lines > 0 && total_lines > max_doc_lines {
+        warnings.push(Violation {
+            kind: ViolationKind::DocTooLong,
+            subject: contract.id.clone(),
+            message: format!(
+                "contract doc `{doc_path}` has {total_lines} lines (soft limit {max_doc_lines}); consider splitting into parent + child contracts"
+            ),
+            location: Some(doc_path.to_string()),
+        });
+    }
+
+    let mut in_fence = false;
+    let mut fence_lang = String::new();
+    let mut fence_start_line = 0usize;
+    let mut fence_lines = 0usize;
+    let mut reported_placeholder = false;
+
+    for (idx, raw_line) in content.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = raw_line.trim();
+
+        if let Some(rest) = trimmed.strip_prefix("```") {
+            if !in_fence {
+                in_fence = true;
+                fence_lang = rest.trim().to_ascii_lowercase();
+                fence_start_line = line_no;
+                fence_lines = 0;
+            } else {
+                let is_diagram = matches!(
+                    fence_lang.as_str(),
+                    "" | "text" | "ascii" | "plain" | "mermaid"
+                );
+                if max_code_block_lines > 0 && !is_diagram && fence_lines > max_code_block_lines {
+                    warnings.push(Violation {
+                        kind: ViolationKind::DocPseudocodeBlock,
+                        subject: contract.id.clone(),
+                        message: format!(
+                            "contract doc `{doc_path}` embeds a {fence_lines}-line `{fence_lang}` code block (soft limit {max_code_block_lines}); keep implementation details in code, not specs"
+                        ),
+                        location: Some(format!("{doc_path}:{fence_start_line}")),
+                    });
+                }
+                in_fence = false;
+            }
+            continue;
+        }
+
+        if in_fence {
+            fence_lines += 1;
+            continue;
+        }
+
+        if !reported_placeholder && contains_placeholder_token(trimmed) {
+            warnings.push(Violation {
+                kind: ViolationKind::DocPlaceholder,
+                subject: contract.id.clone(),
+                message: format!(
+                    "contract doc `{doc_path}` contains unresolved placeholder (`TBD`/`TODO`) at line {line_no}"
+                ),
+                location: Some(format!("{doc_path}:{line_no}")),
+            });
+            reported_placeholder = true;
+        }
+    }
+}
+
+fn contains_placeholder_token(line: &str) -> bool {
+    // Ignore inline code spans like `` `TBD` `` when documenting rules about placeholders.
+    let mut outside_backticks = String::with_capacity(line.len());
+    let mut in_tick = false;
+    for ch in line.chars() {
+        if ch == '`' {
+            in_tick = !in_tick;
+            outside_backticks.push(' ');
+        } else if !in_tick {
+            outside_backticks.push(ch);
+        }
+    }
+    outside_backticks
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| matches!(word, "TBD" | "TODO"))
 }
 
 fn check_bound_path(
@@ -930,6 +1237,135 @@ reason = "No SQLite in core."
     }
 
     #[test]
+    fn test_should_track_parent_child_ancestors_and_recheck_propagation() {
+        let toml = r#"
+version = 1
+
+[project]
+name = "demo"
+watch_roots = ["crates/"]
+
+[[topic]]
+id = "root"
+[[topic]]
+id = "child"
+[[topic]]
+id = "peer"
+
+[[contract]]
+id = "ROOT-00"
+path = "docs/00.md"
+owns = ["root"]
+paths = ["cantus.toml"]
+summary = "Root contract"
+invariants = ["Global invariant"]
+
+[[contract]]
+id = "CHILD-01"
+parent = "ROOT-00"
+path = "docs/01.md"
+owns = ["child"]
+paths = ["crates/core/"]
+summary = "Child contract"
+invariants = ["Child invariant"]
+
+[[contract]]
+id = "PEER-02"
+depends_on = ["ROOT-00"]
+path = "docs/02.md"
+owns = ["peer"]
+paths = ["crates/cli/"]
+summary = "Dependent peer"
+invariants = ["Peer invariant"]
+"#;
+        let manifest = CantusManifest::from_toml_str(toml).unwrap();
+        let mut snap = base_snapshot();
+        snap.existing_files.insert("cantus.toml".to_string());
+        snap.existing_files.insert("docs/01.md".to_string());
+        snap.existing_files.insert("docs/02.md".to_string());
+
+        // Case 1: changing child code surfaces ancestor ROOT-00.
+        snap.changed_files = vec!["crates/core/src/lib.rs".to_string()];
+        let report1 = validate_repo(&manifest, &snap);
+        assert!(report1.ok);
+        assert_eq!(report1.affected_contracts, vec!["CHILD-01"]);
+        assert_eq!(report1.ancestor_contracts, vec!["ROOT-00"]);
+        assert!(report1.needs_recheck.is_empty());
+
+        // Case 2: changing parent doc flags both CHILD-01 and PEER-02 for recheck.
+        snap.changed_files = vec!["docs/00.md".to_string()];
+        let report2 = validate_repo(&manifest, &snap);
+        assert!(report2.ok);
+        assert_eq!(report2.affected_contracts, vec!["ROOT-00"]);
+        assert_eq!(report2.needs_recheck, vec!["CHILD-01", "PEER-02"]);
+    }
+
+    #[test]
+    fn test_should_reject_contract_cycles_and_unknown_parent() {
+        let toml = r#"
+version = 1
+
+[project]
+name = "demo"
+
+[[contract]]
+id = "A"
+parent = "B"
+path = "docs/00.md"
+summary = "A"
+
+[[contract]]
+id = "B"
+parent = "A"
+depends_on = ["MISSING"]
+path = "docs/00.md"
+summary = "B"
+"#;
+        let manifest = CantusManifest::from_toml_str(toml).unwrap();
+        let snap = base_snapshot();
+        let report = validate_repo(&manifest, &snap);
+        assert!(!report.ok);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|v| v.kind == ViolationKind::ContractCycle)
+        );
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|v| v.kind == ViolationKind::UnknownContractRef)
+        );
+    }
+
+    #[test]
+    fn test_should_warn_on_long_doc_pseudocode_block_and_placeholders() {
+        let mut manifest = sample_manifest();
+        manifest.project.max_doc_lines = 10;
+        manifest.project.max_code_block_lines = 3;
+
+        let mut snap = base_snapshot();
+        let mut doc = String::from("# Spec\n\nNeeds work TBD\n\n```rust\n");
+        for i in 0..6 {
+            doc.push_str(&format!("let x_{i} = {i};\n"));
+        }
+        doc.push_str("```\n\n```text\n");
+        for _ in 0..6 {
+            doc.push_str("diagram line\n");
+        }
+        doc.push_str("```\n");
+        snap.contract_docs.insert("docs/00.md".to_string(), doc);
+
+        let report = validate_repo(&manifest, &snap);
+        assert!(report.ok); // warnings do not break `ok`
+        let kinds: Vec<ViolationKind> = report.warnings.iter().map(|w| w.kind).collect();
+        assert!(kinds.contains(&ViolationKind::DocTooLong));
+        assert!(kinds.contains(&ViolationKind::DocPseudocodeBlock));
+        assert!(kinds.contains(&ViolationKind::DocPlaceholder));
+    }
+
+    #[test]
     fn test_should_catch_all_four_negative_injections() {
         let mut manifest = sample_manifest();
         manifest.contract[0]
@@ -938,6 +1374,8 @@ reason = "No SQLite in core."
         manifest.contract.push(crate::ContractDef {
             id: "C-01".to_string(),
             path: "docs/00.md".to_string(),
+            parent: None,
+            depends_on: vec![],
             owns: vec!["core-arch".to_string()],
             paths: vec!["crates/cli/".to_string()],
             summary: "Dup".to_string(),
@@ -973,14 +1411,12 @@ reason = "No SQLite in core."
     fn test_should_catch_cargo_dep_import_rule_and_unregistered_workspace_dep() {
         let manifest = sample_manifest();
         let mut snap = base_snapshot();
-        // Unused/renamed `rusqlite` declared in core's Cargo.toml must fail even with no source `use`.
         snap.module_edges.push(ModuleEdge {
             from_module: "core".to_string(),
             to_module: "rusqlite".to_string(),
             via: "crates/core/Cargo.toml".to_string(),
             is_workspace_member: false,
         });
-        // Dependency on unregistered workspace crate must fail.
         snap.module_edges.push(ModuleEdge {
             from_module: "cli".to_string(),
             to_module: "secret-internal".to_string(),

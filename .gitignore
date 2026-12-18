@@ -1,5 +1,8 @@
 /target
 /.vendors
 /.cantus/taste.db
+/.cantus/taste.db-shm
+/.cantus/taste.db-wal
+/.cantus/overview.html
 /.cantus/audit/latest.json
 .DS_Store

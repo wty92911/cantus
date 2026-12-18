@@ -111,15 +111,31 @@ fn setup_real_cantus_bootstrap(root: &Path) {
         "[package]\nname = \"cantus-cli\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ncantus-core = { path = \"../cantus-core\" }\ncantus-taste = { path = \"../cantus-taste\" }\n",
     )
     .unwrap();
+    fs::create_dir_all(root.join("crates/cantus-cli/src/commands")).unwrap();
     fs::write(
         root.join("crates/cantus-cli/src/main.rs"),
         "fn main() { let _ = cantus_taste::store(); }\n",
     )
     .unwrap();
+    fs::write(
+        root.join("crates/cantus-cli/src/commands/view.rs"),
+        "pub fn ok() {}\n",
+    )
+    .unwrap();
 
     fs::write(
         root.join("docs/00-cantus-m0.md"),
-        "# CANTUS-00 · M0 Architecture\n\nPure core, isolated taste storage.\n",
+        "# CANTUS-00 · Architecture\n\nPure core, isolated taste storage.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("docs/01-core-validation-and-context.md"),
+        "# CANTUS-01 · Core Validation & Context\n\nPure in-memory engine.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("docs/02-human-overview-and-taste.md"),
+        "# CANTUS-02 · Human Overview & Taste\n\nSingle-file HTML overview and SQLite ledger.\n",
     )
     .unwrap();
 
@@ -220,17 +236,17 @@ fn test_real_bootstrap_negative_injection_2_duplicate_topic_owner_exits_1() {
     let tmp = tempdir().unwrap();
     setup_real_cantus_bootstrap(tmp.path());
 
-    // Injection 2: append a second contract claiming ownership of `cantus-m0`.
+    // Injection 2: append a second contract claiming ownership of `cantus-architecture`.
     let manifest_path = tmp.path().join("cantus.toml");
     let mut manifest = fs::read_to_string(&manifest_path).unwrap();
     manifest.push_str(
         r#"
 [[contract]]
-id = "CANTUS-01"
+id = "CANTUS-DUP"
 path = "docs/00-cantus-m0.md"
-owns = ["cantus-m0"]
+owns = ["cantus-architecture"]
 paths = ["crates/cantus-cli/"]
-summary = "Duplicate owner for cantus-m0."
+summary = "Duplicate owner for cantus-architecture."
 "#,
     );
     fs::write(&manifest_path, manifest).unwrap();
@@ -903,12 +919,16 @@ fn test_invalid_base_ref_and_git_mv_rename_tracks_both_old_and_new_paths() {
         ],
     );
 
-    // Working-tree `git status` path must capture BOTH old (affected contract) and new (unmapped).
+    // Working-tree `git status` path must capture BOTH old (affected child + ancestor parent) and new (unmapped).
     let status_out = run_cantus(tmp.path(), &["check", "--strict", "--json"]);
     assert_eq!(status_out.status.code(), Some(2));
     let status_report: Value = serde_json::from_slice(&status_out.stdout).unwrap();
     assert_eq!(
         status_report["affected_contracts"],
+        serde_json::json!(["CANTUS-01"])
+    );
+    assert_eq!(
+        status_report["ancestor_contracts"],
         serde_json::json!(["CANTUS-00"])
     );
     assert_eq!(
@@ -925,12 +945,68 @@ fn test_invalid_base_ref_and_git_mv_rename_tracks_both_old_and_new_paths() {
     let base_report: Value = serde_json::from_slice(&base_out.stdout).unwrap();
     assert_eq!(
         base_report["affected_contracts"],
+        serde_json::json!(["CANTUS-01"])
+    );
+    assert_eq!(
+        base_report["ancestor_contracts"],
         serde_json::json!(["CANTUS-00"])
     );
     assert_eq!(
         base_report["unmapped_changes"],
         serde_json::json!(["crates/orphan/src/moved.rs"])
     );
+}
+
+#[test]
+fn test_parent_doc_change_propagates_needs_recheck_and_map_view_work() {
+    let tmp = tempdir().unwrap();
+    setup_real_cantus_bootstrap(tmp.path());
+
+    run_git(tmp.path(), &["init"]);
+    run_git(tmp.path(), &["config", "user.email", "test@cantus.local"]);
+    run_git(tmp.path(), &["config", "user.name", "Cantus Test"]);
+    run_git(tmp.path(), &["add", "."]);
+    run_git(tmp.path(), &["commit", "-m", "baseline"]);
+
+    // Modify parent contract doc -> child contracts MUST appear in `needs_recheck`.
+    fs::write(
+        tmp.path().join("docs/00-cantus-m0.md"),
+        "# CANTUS-00 · Updated Parent\n\nNew global rule.\n",
+    )
+    .unwrap();
+
+    let check_out = run_cantus(tmp.path(), &["check", "--strict", "--json"]);
+    assert_eq!(check_out.status.code(), Some(0));
+    let report: Value = serde_json::from_slice(&check_out.stdout).unwrap();
+    assert_eq!(
+        report["affected_contracts"],
+        serde_json::json!(["CANTUS-00"])
+    );
+    assert_eq!(
+        report["needs_recheck"],
+        serde_json::json!(["CANTUS-01", "CANTUS-02"])
+    );
+
+    // `cantus map` prints human tree and `cantus view` generates single-file HTML.
+    let map_out = run_cantus(tmp.path(), &["map"]);
+    assert_eq!(map_out.status.code(), Some(0));
+    let map_text = String::from_utf8_lossy(&map_out.stdout);
+    assert!(map_text.contains("CANTUS-00"));
+    assert!(map_text.contains("CANTUS-01"));
+    assert!(map_text.contains("CANTUS-02"));
+
+    let view_out = run_cantus(tmp.path(), &["view", "--json"]);
+    assert_eq!(view_out.status.code(), Some(0));
+    let view_json: Value = serde_json::from_slice(&view_out.stdout).unwrap();
+    assert_eq!(view_json["ok"], Value::Bool(true));
+
+    let html_path = tmp.path().join(".cantus/overview.html");
+    assert!(html_path.is_file());
+    let html = fs::read_to_string(&html_path).unwrap();
+    assert!(html.contains("<svg"));
+    assert!(html.contains("CANTUS-00"));
+    assert!(html.contains("CANTUS-01"));
+    assert!(html.contains("cantus-core"));
 }
 
 #[test]

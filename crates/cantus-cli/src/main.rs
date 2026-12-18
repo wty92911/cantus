@@ -12,10 +12,10 @@ use std::process::ExitCode;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
-use crate::commands::{check, context, hook, init, research, show, taste};
+use crate::commands::{check, context, hook, init, research, show, taste, view};
 use crate::workspace::resolve_root;
 
-/// Cantus: zero-LLM, Git-native engineering truth manifest, research & spikes, bounded hook context, and taste ledger.
+/// Cantus: zero-LLM, Git-native engineering truth manifest, research & spikes, bounded hook context, human overview, and taste ledger.
 #[derive(Debug, Parser)]
 #[command(name = "cantus", version, about)]
 struct Cli {
@@ -30,14 +30,18 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Idempotently initialize `cantus.toml`, `.cantus/taste.md`, and `docs/00-cantus.md`.
+    /// Idempotently initialize `cantus.toml`, `.cantus/taste.md`, `docs/00-cantus.md`, and 4 universal skills.
     Init(init::InitArgs),
-    /// Validate `cantus.toml` path bindings, topic ownership, module topology, import rules, and diff impact.
+    /// Validate `cantus.toml` path bindings, topic ownership, contract hierarchy, module topology, import rules, doc health, and diff impact.
     Check(check::CheckArgs),
     /// Compile bounded governance context for a target file or PreToolUse hook payload.
     Context(context::ContextArgs),
     /// Display a contract's metadata and full markdown document.
     Show(show::ShowArgs),
+    /// Print a 1-screen human overview of contract hierarchy, module topology, taste rules, research verdicts, and recent rule changes.
+    Map(view::MapArgs),
+    /// Generate a zero-server, single-file responsive HTML overview (`.cantus/overview.html`) for humans to review the project.
+    View(view::ViewArgs),
     /// Mount isolated `.vendors/` references, scaffold Study/Spike cards, and verify completion.
     Research(research::ResearchArgs),
     /// Record human corrections, list entries, distill clusters, and promote rules to `.cantus/taste.md`.
@@ -71,6 +75,14 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
         Command::Show(args) => {
             let root = resolve_root(cli.root.as_deref(), false)?;
             show::run(&root, args)
+        }
+        Command::Map(args) => {
+            let root = resolve_root(cli.root.as_deref(), false)?;
+            view::run_map(&root, args)
+        }
+        Command::View(args) => {
+            let root = resolve_root(cli.root.as_deref(), false)?;
+            view::run_view(&root, args)
         }
         Command::Research(args) => {
             let root = resolve_root(cli.root.as_deref(), false)?;

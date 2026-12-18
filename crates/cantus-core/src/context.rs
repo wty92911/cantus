@@ -1,8 +1,10 @@
 //! Bounded context compiler for `cantus context --for-path`.
 
+use std::collections::{BTreeMap, HashSet};
+
 use serde::{Deserialize, Serialize};
 
-use crate::schema::CantusManifest;
+use crate::schema::{CantusManifest, ContractDef};
 use crate::taste::TasteRule;
 use crate::validate::{normalize_rel_path, path_matches_pattern};
 
@@ -42,12 +44,26 @@ pub struct ContractHit {
     pub id: String,
     /// Relative markdown doc path.
     pub path: String,
+    /// Optional parent contract ID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
     /// Specific bound path pattern that matched.
     pub matched_pattern: String,
     /// One-sentence summary.
     pub summary: String,
     /// Hard invariants.
     pub invariants: Vec<String>,
+}
+
+/// Lightweight parent contract summary for hierarchical context projection.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AncestorHint {
+    /// Parent contract ID.
+    pub id: String,
+    /// Relative markdown doc path.
+    pub path: String,
+    /// One-sentence summary.
+    pub summary: String,
 }
 
 /// Import restriction applicable to the target path.
@@ -71,6 +87,9 @@ pub struct ContextBundle {
     pub module: Option<ModuleContext>,
     /// Matching contracts sorted by most-specific path first.
     pub contracts: Vec<ContractHit>,
+    /// Ancestor contracts above `contracts` (included concisely so child edits stay aligned with parent rules).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ancestors: Vec<AncestorHint>,
     /// Import restrictions forbidding specific symbols in this file.
     pub forbidden_imports: Vec<ImportRuleHint>,
     /// Active engineering taste rules.
@@ -103,6 +122,12 @@ pub fn compile_context(
             allow_deps: m.allow_deps.clone(),
         });
 
+    let contracts_by_id: BTreeMap<&str, &ContractDef> = manifest
+        .contract
+        .iter()
+        .map(|c| (c.id.as_str(), c))
+        .collect();
+
     let mut scored_contracts: Vec<(usize, ContractHit)> = Vec::new();
     for contract in &manifest.contract {
         let mut best_match: Option<(usize, String)> = None;
@@ -127,6 +152,7 @@ pub fn compile_context(
                 ContractHit {
                     id: contract.id.clone(),
                     path: contract.path.clone(),
+                    parent: contract.parent.clone(),
                     matched_pattern,
                     summary: contract.summary.clone(),
                     invariants: contract.invariants.clone(),
@@ -136,6 +162,32 @@ pub fn compile_context(
     }
     scored_contracts.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
     let contracts: Vec<ContractHit> = scored_contracts.into_iter().map(|(_, hit)| hit).collect();
+
+    // Collect ancestor contracts not already directly matched, closest parent first.
+    let matched_ids: HashSet<&str> = contracts.iter().map(|c| c.id.as_str()).collect();
+    let mut seen_ancestors: HashSet<&str> = HashSet::new();
+    let mut ancestors: Vec<AncestorHint> = Vec::new();
+    for hit in &contracts {
+        let mut cur = hit.parent.as_deref();
+        let mut walk_guard: HashSet<&str> = HashSet::new();
+        while let Some(parent_id) = cur {
+            if !walk_guard.insert(parent_id) {
+                break;
+            }
+            if let Some(parent_def) = contracts_by_id.get(parent_id) {
+                if !matched_ids.contains(parent_id) && seen_ancestors.insert(parent_id) {
+                    ancestors.push(AncestorHint {
+                        id: parent_def.id.clone(),
+                        path: parent_def.path.clone(),
+                        summary: parent_def.summary.clone(),
+                    });
+                }
+                cur = parent_def.parent.as_deref();
+            } else {
+                break;
+            }
+        }
+    }
 
     let forbidden_imports: Vec<ImportRuleHint> = manifest
         .import_rule
@@ -157,15 +209,13 @@ pub fn compile_context(
         target_path: norm,
         module,
         contracts,
+        ancestors,
         forbidden_imports,
         taste_rules: taste_rules.to_vec(),
     }
 }
 
 /// Format a [`ContextBundle`] for Hook injection under strict line & UTF-8 byte budgets.
-///
-/// Multi-line fields from `cantus.toml` or `taste.md` are flattened into single logical lines
-/// before budget enforcement so actual output lines NEVER exceed `budget.max_lines`.
 pub fn format_hook_output(bundle: &ContextBundle, budget: &ContextBudget) -> String {
     if bundle.is_empty() || budget.max_lines == 0 || budget.max_bytes == 0 {
         return String::new();
@@ -217,6 +267,15 @@ pub fn format_hook_output(bundle: &ContextBundle, budget: &ContextBudget) -> Str
         for inv in &contract.invariants {
             lines.push(format!("  ! {}", flatten_single_line(inv)));
         }
+    }
+
+    for anc in &bundle.ancestors {
+        lines.push(format!(
+            "parent {} ({}): {}",
+            flatten_single_line(&anc.id),
+            flatten_single_line(&anc.path),
+            flatten_single_line(&anc.summary)
+        ));
     }
 
     if !bundle.taste_rules.is_empty() {
@@ -306,6 +365,42 @@ fn enforce_budget(lines: &[String], budget: &ContextBudget, footer: &str) -> Str
 mod tests {
     use super::*;
     use crate::CantusManifest;
+
+    #[test]
+    fn test_should_include_parent_summary_when_matching_child_contract() {
+        let toml = r#"
+version = 1
+
+[project]
+name = "cantus"
+watch_roots = ["crates/"]
+
+[[contract]]
+id = "ROOT-00"
+path = "docs/00.md"
+paths = ["cantus.toml"]
+summary = "Top-level invariants."
+invariants = ["Global rule"]
+
+[[contract]]
+id = "CHILD-01"
+parent = "ROOT-00"
+path = "docs/01.md"
+paths = ["crates/cantus-core/"]
+summary = "Pure validation engine."
+invariants = ["No IO"]
+"#;
+        let manifest = CantusManifest::from_toml_str(toml).unwrap();
+        let bundle = compile_context(&manifest, &[], "crates/cantus-core/src/lib.rs");
+        assert_eq!(bundle.contracts.len(), 1);
+        assert_eq!(bundle.contracts[0].id, "CHILD-01");
+        assert_eq!(bundle.ancestors.len(), 1);
+        assert_eq!(bundle.ancestors[0].id, "ROOT-00");
+
+        let out = format_hook_output(&bundle, &ContextBudget::default());
+        assert!(out.contains("contract CHILD-01"));
+        assert!(out.contains("parent ROOT-00"));
+    }
 
     #[test]
     fn test_should_enforce_hook_line_and_byte_budget_even_with_multiline_fields() {

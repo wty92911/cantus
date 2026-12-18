@@ -9,15 +9,16 @@ pub mod taste;
 pub mod validate;
 
 pub use context::{
-    ContextBudget, ContextBundle, ContractHit, ImportRuleHint, ModuleContext, compile_context,
-    format_hook_output,
+    AncestorHint, ContextBudget, ContextBundle, ContractHit, ImportRuleHint, ModuleContext,
+    compile_context, format_hook_output,
 };
 pub use error::CoreError;
 pub use schema::{
-    CantusManifest, ContractDef, ImportRuleDef, ModuleDef, ProjectConfig, TopicDef, VerifierDef,
+    CantusManifest, ContractDef, DEFAULT_MAX_CODE_BLOCK_LINES, DEFAULT_MAX_DOC_LINES,
+    ImportRuleDef, ModuleDef, ProjectConfig, TopicDef, VerifierDef,
 };
 pub use taste::{TasteEntry, TasteRule, next_rule_id, parse_taste_md, render_taste_md};
 pub use validate::{
     CheckReport, CheckSummary, ModuleEdge, RepoSnapshot, SourceFile, Violation, ViolationKind,
-    normalize_rel_path, path_matches_pattern, validate_repo,
+    has_forbidden_path_syntax, normalize_rel_path, path_matches_pattern, validate_repo,
 };

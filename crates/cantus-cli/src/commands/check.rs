@@ -91,6 +91,20 @@ fn print_human_report(report: &CheckReport, strict: bool) {
         );
     }
 
+    if !report.ancestor_contracts.is_empty() {
+        println!(
+            "Ancestor contracts: {}",
+            report.ancestor_contracts.join(", ")
+        );
+    }
+
+    if !report.needs_recheck.is_empty() {
+        println!(
+            "Needs recheck (parent/upstream changed): {}",
+            report.needs_recheck.join(", ")
+        );
+    }
+
     if !report.unmapped_changes.is_empty() {
         println!("\nUnmapped changes under watch_roots:");
         for path in &report.unmapped_changes {
@@ -115,11 +129,16 @@ fn violation_kind_label(kind: ViolationKind) -> &'static str {
         ViolationKind::UndeclaredTopic => "undeclared_topic",
         ViolationKind::DuplicateTopicOwner => "duplicate_topic_owner",
         ViolationKind::DuplicateContractId => "duplicate_contract_id",
+        ViolationKind::UnknownContractRef => "unknown_contract_ref",
+        ViolationKind::ContractCycle => "contract_cycle",
         ViolationKind::DuplicateModuleName => "duplicate_module_name",
         ViolationKind::UnknownModuleDep => "unknown_module_dep",
         ViolationKind::ForbiddenModuleDep => "forbidden_module_dep",
         ViolationKind::ModuleCycle => "module_cycle",
         ViolationKind::ForbiddenImport => "forbidden_import",
+        ViolationKind::DocTooLong => "doc_too_long",
+        ViolationKind::DocPseudocodeBlock => "doc_pseudocode_block",
+        ViolationKind::DocPlaceholder => "doc_placeholder",
         ViolationKind::UnmappedChange => "unmapped_change",
     }
 }

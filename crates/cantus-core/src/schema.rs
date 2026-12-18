@@ -7,13 +7,19 @@ use crate::CoreError;
 /// Supported `cantus.toml` schema version.
 pub const SUPPORTED_MANIFEST_VERSION: u32 = 1;
 
+/// Default soft line budget for a single live contract document.
+pub const DEFAULT_MAX_DOC_LINES: usize = 250;
+
+/// Default soft line budget for a single non-diagram fenced code block inside a contract doc.
+pub const DEFAULT_MAX_CODE_BLOCK_LINES: usize = 40;
+
 /// Top-level `cantus.toml` truth manifest.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CantusManifest {
     /// Schema version (must equal `1`).
     pub version: u32,
-    /// Project-level paths and watch roots.
+    /// Project-level paths, watch roots, and doc quality thresholds.
     pub project: ProjectConfig,
     /// Declared topic vocabulary.
     #[serde(default)]
@@ -52,6 +58,9 @@ impl CantusManifest {
 pub struct ProjectConfig {
     /// Repository or workspace name.
     pub name: String,
+    /// Optional one-line project purpose shown in `cantus map` and `cantus view`.
+    #[serde(default)]
+    pub description: Option<String>,
     /// Relative path to the human-curated taste rules markdown file.
     #[serde(default = "default_taste_file")]
     pub taste_file: String,
@@ -64,6 +73,12 @@ pub struct ProjectConfig {
     /// Directory prefixes whose source changes should be covered by at least one contract.
     #[serde(default)]
     pub watch_roots: Vec<String>,
+    /// Soft max line count per live contract document before suggesting a parent/child split.
+    #[serde(default = "default_max_doc_lines")]
+    pub max_doc_lines: usize,
+    /// Soft max line count per non-diagram fenced code block inside a live contract document.
+    #[serde(default = "default_max_code_block_lines")]
+    pub max_code_block_lines: usize,
 }
 
 fn default_taste_file() -> String {
@@ -76,6 +91,14 @@ fn default_taste_db() -> String {
 
 fn default_vendors_dir() -> String {
     ".vendors".to_string()
+}
+
+fn default_max_doc_lines() -> usize {
+    DEFAULT_MAX_DOC_LINES
+}
+
+fn default_max_code_block_lines() -> usize {
+    DEFAULT_MAX_CODE_BLOCK_LINES
 }
 
 /// Single declared topic in the repository vocabulary.
@@ -97,6 +120,12 @@ pub struct ContractDef {
     pub id: String,
     /// Relative path to the authoritative markdown file.
     pub path: String,
+    /// Optional parent contract ID forming an acyclic contract hierarchy.
+    #[serde(default)]
+    pub parent: Option<String>,
+    /// Optional upstream contract IDs this contract depends on.
+    #[serde(default)]
+    pub depends_on: Vec<String>,
     /// Canonical topics owned exclusively by this contract.
     #[serde(default)]
     pub owns: Vec<String>,

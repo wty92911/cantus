@@ -40,9 +40,32 @@ pub fn build_repo_snapshot(
     )?;
 
     snapshot.module_edges = extract_rust_module_edges(root, manifest);
+    snapshot.contract_docs = load_contract_docs(root, manifest);
     snapshot.changed_files = collect_changed_files(root, base_sha)?;
 
     Ok(snapshot)
+}
+
+fn load_contract_docs(
+    root: &Path,
+    manifest: &CantusManifest,
+) -> std::collections::BTreeMap<String, String> {
+    let mut docs = std::collections::BTreeMap::new();
+    for contract in &manifest.contract {
+        if cantus_core::has_forbidden_path_syntax(&contract.path) || contract.path.ends_with('/') {
+            continue;
+        }
+        let norm = normalize_rel_path(&contract.path);
+        if docs.contains_key(&norm) {
+            continue;
+        }
+        if let Ok(abs) = crate::workspace::resolve_repo_path(root, &contract.path)
+            && let Ok(content) = fs::read_to_string(&abs)
+        {
+            docs.insert(norm, content);
+        }
+    }
+    docs
 }
 
 fn build_ignored_rel_dirs(manifest: &CantusManifest) -> HashSet<String> {

@@ -149,8 +149,8 @@ fn starter_taste_rules() -> Vec<TasteRule> {
     vec![
         TasteRule {
             id: "T-01".to_string(),
-            category: "架构克制".to_string(),
-            statement: "不为假想的未来需求提前抽取泛型、trait 层或插件框架；只在出现第 2–3 个真实消费者时再抽象。".to_string(),
+            category: "职责边界优先".to_string(),
+            statement: "不为假想的未来需求提前抽取泛型或插件框架，也不为减少模块数把不同职责强耦合堆在一起。".to_string(),
         },
         TasteRule {
             id: "T-02".to_string(),
