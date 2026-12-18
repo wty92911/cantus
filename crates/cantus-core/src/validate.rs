@@ -1,0 +1,860 @@
+//! Pure in-memory validation engine for `cantus check`.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use serde::{Deserialize, Serialize};
+
+use crate::schema::{CantusManifest, SUPPORTED_MANIFEST_VERSION};
+
+/// Directed dependency edge observed between two workspace modules.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModuleEdge {
+    /// Dependent module name.
+    pub from_module: String,
+    /// Target module name.
+    pub to_module: String,
+    /// Source of this edge (e.g. `Cargo.toml` or `cargo metadata`).
+    pub via: String,
+}
+
+/// One source file supplied for deterministic import-boundary scanning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceFile {
+    /// Normalized repository-relative path.
+    pub path: String,
+    /// UTF-8 source contents.
+    pub content: String,
+}
+
+/// Pure in-memory repository snapshot consumed by [`validate_repo`].
+#[derive(Debug, Clone, Default)]
+pub struct RepoSnapshot {
+    /// Existing relative file paths (normalized with forward slashes, no leading `./`).
+    pub existing_files: BTreeSet<String>,
+    /// Existing relative directory paths (normalized with trailing `/`).
+    pub existing_dirs: BTreeSet<String>,
+    /// Observed workspace module dependency edges.
+    pub module_edges: Vec<ModuleEdge>,
+    /// Source files scanned for symbol-level `[[import_rule]]` compliance.
+    pub source_files: Vec<SourceFile>,
+    /// Changed file paths (from `git diff` / working tree) for impact & unmapped detection.
+    pub changed_files: Vec<String>,
+}
+
+/// Machine-readable violation category.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ViolationKind {
+    /// Unsupported manifest schema version.
+    SchemaVersion,
+    /// Forbidden glob wildcard or malformed path syntax.
+    InvalidPathPattern,
+    /// Bound file or directory does not exist on disk.
+    MissingPath,
+    /// Topic referenced in `owns` was never declared in `[[topic]]`.
+    UndeclaredTopic,
+    /// Two contracts claim ownership of the same topic.
+    DuplicateTopicOwner,
+    /// Duplicate contract ID.
+    DuplicateContractId,
+    /// Duplicate module name.
+    DuplicateModuleName,
+    /// `allow_deps` references an undeclared module.
+    UnknownModuleDep,
+    /// Observed dependency violates `allow_deps`.
+    ForbiddenModuleDep,
+    /// Module dependency graph contains a cycle.
+    ModuleCycle,
+    /// Source file imports a symbol outside `allowed_paths`.
+    ForbiddenImport,
+    /// Changed file inside `watch_roots` is not governed by any contract.
+    UnmappedChange,
+}
+
+/// Single diagnostic violation reported by `cantus check`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Violation {
+    /// Category of violation.
+    pub kind: ViolationKind,
+    /// Contract, module, rule, or topic identifier.
+    pub subject: String,
+    /// Actionable human-readable explanation.
+    pub message: String,
+    /// Optional offending file path or path:line.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+}
+
+/// Summary counters for quick CLI & CI inspection.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CheckSummary {
+    /// Total hard errors.
+    pub error_count: usize,
+    /// Total warnings.
+    pub warning_count: usize,
+    /// Number of affected contracts for the current diff.
+    pub affected_contract_count: usize,
+    /// Number of unmapped changed files under `watch_roots`.
+    pub unmapped_change_count: usize,
+}
+
+/// Full structured report produced by [`validate_repo`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CheckReport {
+    /// True when `errors` is empty.
+    pub ok: bool,
+    /// Hard structural, topology, or import violations (exit code 1).
+    pub errors: Vec<Violation>,
+    /// Non-fatal warnings.
+    pub warnings: Vec<Violation>,
+    /// Contracts impacted by `changed_files`.
+    pub affected_contracts: Vec<String>,
+    /// Changed files under `watch_roots` matching no contract (exit code 2 under `--strict`).
+    pub unmapped_changes: Vec<String>,
+    /// Summary counters.
+    pub summary: CheckSummary,
+}
+
+/// Normalize a repository-relative path to POSIX forward slashes without leading `./`.
+pub fn normalize_rel_path(path: &str) -> String {
+    let mut s = path.replace('\\', "/");
+    while let Some(stripped) = s.strip_prefix("./") {
+        s = stripped.to_string();
+    }
+    while let Some(stripped) = s.strip_prefix('/') {
+        s = stripped.to_string();
+    }
+    s
+}
+
+/// Return true if a pattern contains forbidden glob metacharacters or path traversal.
+pub fn has_forbidden_path_syntax(pattern: &str) -> bool {
+    pattern.is_empty()
+        || pattern.contains('*')
+        || pattern.contains('?')
+        || pattern.contains('[')
+        || pattern.contains(']')
+        || pattern.contains("..")
+        || pattern.starts_with('/')
+}
+
+/// Check whether `target_path` matches a Cantus exact file or `/` directory prefix pattern.
+pub fn path_matches_pattern(target_path: &str, pattern: &str) -> bool {
+    let target = normalize_rel_path(target_path);
+    let pat = normalize_rel_path(pattern);
+    if pat.ends_with('/') {
+        target.starts_with(&pat) || format!("{target}/") == pat
+    } else {
+        target == pat
+    }
+}
+
+/// Validate a manifest against an in-memory repository snapshot.
+pub fn validate_repo(manifest: &CantusManifest, snapshot: &RepoSnapshot) -> CheckReport {
+    let mut errors = Vec::new();
+    let warnings = Vec::new();
+
+    if manifest.version != SUPPORTED_MANIFEST_VERSION {
+        errors.push(Violation {
+            kind: ViolationKind::SchemaVersion,
+            subject: "version".to_string(),
+            message: format!(
+                "unsupported schema version {} (expected {})",
+                manifest.version, SUPPORTED_MANIFEST_VERSION
+            ),
+            location: Some("cantus.toml".to_string()),
+        });
+    }
+
+    // 1. Validate watch_roots syntax & existence.
+    for root in &manifest.project.watch_roots {
+        check_bound_path(root, "project.watch_roots", snapshot, &mut errors, true);
+    }
+
+    // 2. Validate declared topics, unique contract IDs, topic ownership, and contract paths.
+    let declared_topics: HashSet<&str> = manifest.topic.iter().map(|t| t.id.as_str()).collect();
+    let mut seen_contracts: HashSet<&str> = HashSet::new();
+    let mut topic_owners: HashMap<&str, &str> = HashMap::new();
+
+    for contract in &manifest.contract {
+        if !seen_contracts.insert(contract.id.as_str()) {
+            errors.push(Violation {
+                kind: ViolationKind::DuplicateContractId,
+                subject: contract.id.clone(),
+                message: format!("duplicate contract id `{}`", contract.id),
+                location: Some("cantus.toml".to_string()),
+            });
+        }
+
+        // Contract's own markdown file must exist as a file.
+        let doc_path = normalize_rel_path(&contract.path);
+        if has_forbidden_path_syntax(&doc_path) || doc_path.ends_with('/') {
+            errors.push(Violation {
+                kind: ViolationKind::InvalidPathPattern,
+                subject: contract.id.clone(),
+                message: format!(
+                    "contract `{}` doc path `{}` must be an exact file path",
+                    contract.id, contract.path
+                ),
+                location: Some(contract.path.clone()),
+            });
+        } else if !snapshot.existing_files.contains(&doc_path) {
+            errors.push(Violation {
+                kind: ViolationKind::MissingPath,
+                subject: contract.id.clone(),
+                message: format!(
+                    "contract `{}` markdown file `{}` does not exist",
+                    contract.id, doc_path
+                ),
+                location: Some(doc_path),
+            });
+        }
+
+        // Topic declarations and unique owner enforcement.
+        for topic_id in &contract.owns {
+            if !declared_topics.contains(topic_id.as_str()) {
+                errors.push(Violation {
+                    kind: ViolationKind::UndeclaredTopic,
+                    subject: contract.id.clone(),
+                    message: format!(
+                        "contract `{}` owns undeclared topic `{}`; declare it in [[topic]] first",
+                        contract.id, topic_id
+                    ),
+                    location: Some("cantus.toml".to_string()),
+                });
+            } else if let Some(prev_owner) = topic_owners.insert(topic_id.as_str(), &contract.id) {
+                errors.push(Violation {
+                    kind: ViolationKind::DuplicateTopicOwner,
+                    subject: topic_id.clone(),
+                    message: format!(
+                        "topic `{}` has multiple owners: `{}` and `{}`",
+                        topic_id, prev_owner, contract.id
+                    ),
+                    location: Some("cantus.toml".to_string()),
+                });
+            }
+        }
+
+        // Bound code paths must be exact files or `/` directories and physically exist.
+        for bound in &contract.paths {
+            check_bound_path(bound, &contract.id, snapshot, &mut errors, false);
+        }
+    }
+
+    // 3. Validate modules, allow_deps, cycles, and observed dependency edges.
+    let mut modules_by_name: BTreeMap<&str, &crate::schema::ModuleDef> = BTreeMap::new();
+    for module in &manifest.module {
+        if modules_by_name
+            .insert(module.name.as_str(), module)
+            .is_some()
+        {
+            errors.push(Violation {
+                kind: ViolationKind::DuplicateModuleName,
+                subject: module.name.clone(),
+                message: format!("duplicate module `{}` in [[module]]", module.name),
+                location: Some("cantus.toml".to_string()),
+            });
+        }
+        check_bound_path(&module.path, &module.name, snapshot, &mut errors, true);
+    }
+
+    for module in &manifest.module {
+        for dep in &module.allow_deps {
+            if !modules_by_name.contains_key(dep.as_str()) {
+                errors.push(Violation {
+                    kind: ViolationKind::UnknownModuleDep,
+                    subject: module.name.clone(),
+                    message: format!(
+                        "module `{}` lists unknown module `{}` in allow_deps",
+                        module.name, dep
+                    ),
+                    location: Some("cantus.toml".to_string()),
+                });
+            }
+        }
+    }
+
+    detect_module_cycles(&modules_by_name, &mut errors);
+
+    for edge in &snapshot.module_edges {
+        if let Some(from_mod) = modules_by_name.get(edge.from_module.as_str())
+            && modules_by_name.contains_key(edge.to_module.as_str())
+            && edge.from_module != edge.to_module
+            && !from_mod.allow_deps.iter().any(|d| d == &edge.to_module)
+        {
+            errors.push(Violation {
+                kind: ViolationKind::ForbiddenModuleDep,
+                subject: edge.from_module.clone(),
+                message: format!(
+                    "module `{}` depends on `{}` (via {}), which is not permitted by allow_deps {:?}",
+                    edge.from_module, edge.to_module, edge.via, from_mod.allow_deps
+                ),
+                location: Some(edge.via.clone()),
+            });
+        }
+    }
+
+    // 4. Validate import_rule syntax, allowed_paths existence, and scan source files.
+    for rule in &manifest.import_rule {
+        for allowed in &rule.allowed_paths {
+            check_bound_path(allowed, &rule.name, snapshot, &mut errors, false);
+        }
+    }
+
+    for src in &snapshot.source_files {
+        let norm_path = normalize_rel_path(&src.path);
+        let imported = scan_imported_symbols(&src.content);
+        if imported.is_empty() {
+            continue;
+        }
+        for rule in &manifest.import_rule {
+            let is_allowed = rule
+                .allowed_paths
+                .iter()
+                .any(|p| path_matches_pattern(&norm_path, p));
+            if is_allowed {
+                continue;
+            }
+            for sym in &rule.symbols {
+                if let Some(&line_no) = imported.get(sym.as_str()) {
+                    errors.push(Violation {
+                        kind: ViolationKind::ForbiddenImport,
+                        subject: rule.name.clone(),
+                        message: format!(
+                            "symbol `{}` imported outside allowed_paths {:?}: {}",
+                            sym, rule.allowed_paths, rule.reason
+                        ),
+                        location: Some(format!("{norm_path}:{line_no}")),
+                    });
+                }
+            }
+        }
+    }
+
+    // 5. Compute diff impact (affected_contracts + unmapped_changes under watch_roots).
+    let mut affected_set: BTreeSet<String> = BTreeSet::new();
+    let mut unmapped_set: BTreeSet<String> = BTreeSet::new();
+
+    for raw_changed in &snapshot.changed_files {
+        let changed = normalize_rel_path(raw_changed);
+        if changed.is_empty() {
+            continue;
+        }
+        let mut matched_any = false;
+        for contract in &manifest.contract {
+            let doc_matches = normalize_rel_path(&contract.path) == changed;
+            let bound_matches = contract
+                .paths
+                .iter()
+                .any(|p| path_matches_pattern(&changed, p));
+            if doc_matches || bound_matches {
+                affected_set.insert(contract.id.clone());
+                matched_any = true;
+            }
+        }
+        if !matched_any {
+            let in_watch_root = manifest
+                .project
+                .watch_roots
+                .iter()
+                .any(|root| path_matches_pattern(&changed, root));
+            if in_watch_root {
+                unmapped_set.insert(changed);
+            }
+        }
+    }
+
+    let affected_contracts: Vec<String> = affected_set.into_iter().collect();
+    let unmapped_changes: Vec<String> = unmapped_set.into_iter().collect();
+    let summary = CheckSummary {
+        error_count: errors.len(),
+        warning_count: warnings.len(),
+        affected_contract_count: affected_contracts.len(),
+        unmapped_change_count: unmapped_changes.len(),
+    };
+
+    CheckReport {
+        ok: errors.is_empty(),
+        errors,
+        warnings,
+        affected_contracts,
+        unmapped_changes,
+        summary,
+    }
+}
+
+fn check_bound_path(
+    raw: &str,
+    subject: &str,
+    snapshot: &RepoSnapshot,
+    errors: &mut Vec<Violation>,
+    require_dir: bool,
+) {
+    let norm = normalize_rel_path(raw);
+    if has_forbidden_path_syntax(raw) {
+        errors.push(Violation {
+            kind: ViolationKind::InvalidPathPattern,
+            subject: subject.to_string(),
+            message: format!(
+                "path `{raw}` uses forbidden glob or traversal syntax; use exact files or `/` directory prefixes"
+            ),
+            location: Some(raw.to_string()),
+        });
+        return;
+    }
+
+    if require_dir && !norm.ends_with('/') {
+        errors.push(Violation {
+            kind: ViolationKind::InvalidPathPattern,
+            subject: subject.to_string(),
+            message: format!("directory path `{raw}` must end with `/`"),
+            location: Some(raw.to_string()),
+        });
+        return;
+    }
+
+    if norm.ends_with('/') {
+        if !snapshot.existing_dirs.contains(&norm) {
+            errors.push(Violation {
+                kind: ViolationKind::MissingPath,
+                subject: subject.to_string(),
+                message: format!("bound directory `{norm}` does not exist"),
+                location: Some(norm),
+            });
+        }
+    } else if !snapshot.existing_files.contains(&norm) {
+        errors.push(Violation {
+            kind: ViolationKind::MissingPath,
+            subject: subject.to_string(),
+            message: format!(
+                "bound file `{norm}` does not exist (if it is a directory, end with `/`)"
+            ),
+            location: Some(norm),
+        });
+    }
+}
+
+fn detect_module_cycles(
+    modules: &BTreeMap<&str, &crate::schema::ModuleDef>,
+    errors: &mut Vec<Violation>,
+) {
+    // 0 = unvisited, 1 = visiting, 2 = visited
+    let mut state: HashMap<&str, u8> = HashMap::new();
+    let mut reported: HashSet<String> = HashSet::new();
+
+    for &name in modules.keys() {
+        if state.get(name).copied().unwrap_or(0) == 0 {
+            let mut stack = Vec::new();
+            dfs_cycle(name, modules, &mut state, &mut stack, &mut reported, errors);
+        }
+    }
+}
+
+fn dfs_cycle<'a>(
+    node: &'a str,
+    modules: &BTreeMap<&'a str, &'a crate::schema::ModuleDef>,
+    state: &mut HashMap<&'a str, u8>,
+    stack: &mut Vec<&'a str>,
+    reported: &mut HashSet<String>,
+    errors: &mut Vec<Violation>,
+) {
+    state.insert(node, 1);
+    stack.push(node);
+
+    if let Some(def) = modules.get(node) {
+        for dep in &def.allow_deps {
+            let dep_str = dep.as_str();
+            if !modules.contains_key(dep_str) {
+                continue;
+            }
+            match state.get(dep_str).copied().unwrap_or(0) {
+                0 => dfs_cycle(dep_str, modules, state, stack, reported, errors),
+                1 => {
+                    if let Some(pos) = stack.iter().position(|&n| n == dep_str) {
+                        let mut cycle: Vec<&str> = stack[pos..].to_vec();
+                        cycle.push(dep_str);
+                        let key = cycle.join(" -> ");
+                        if reported.insert(key.clone()) {
+                            errors.push(Violation {
+                                kind: ViolationKind::ModuleCycle,
+                                subject: node.to_string(),
+                                message: format!("cyclic module dependency detected: {key}"),
+                                location: Some("cantus.toml".to_string()),
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    stack.pop();
+    state.insert(node, 2);
+}
+
+/// Deterministically extract imported root symbols -> first 1-based line number,
+/// skipping `//` comments, `/* ... */` block comments, and string literals.
+pub fn scan_imported_symbols(content: &str) -> HashMap<String, usize> {
+    let mut found: HashMap<String, usize> = HashMap::new();
+    let stripped = strip_comments_preserving_lines(content);
+
+    for (idx, raw_line) in stripped.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+
+        // Rust: `use foo::...`, `pub use foo::...`, `extern crate foo;`
+        if let Some(rest) = strip_rust_use_prefix(line) {
+            if let Some(sym) = extract_leading_ident(rest) {
+                found.entry(sym).or_insert(line_no);
+            }
+        } else if let Some(rest) = line.strip_prefix("extern crate ")
+            && let Some(sym) = extract_leading_ident(rest)
+        {
+            found.entry(sym).or_insert(line_no);
+        }
+
+        // Rust qualified path calls: `rusqlite::Connection`
+        for sym in extract_rust_path_roots(line) {
+            found.entry(sym).or_insert(line_no);
+        }
+
+        // Python: `from foo.bar import ...` or `import foo, bar`
+        if let Some(rest) = line.strip_prefix("from ")
+            && rest.contains(" import ")
+            && let Some(sym) = extract_leading_ident(rest)
+        {
+            found.entry(sym).or_insert(line_no);
+        } else if let Some(rest) = line.strip_prefix("import ")
+            && !rest.contains(" from ")
+            && let Some(sym) = extract_leading_ident(rest)
+        {
+            found.entry(sym).or_insert(line_no);
+        }
+
+        // JS/TS: `import ... from "pkg"` / `require("pkg")`
+        if line.contains(" from ")
+            && let Some(pkg) = extract_quoted_after(line, " from ")
+        {
+            found.entry(pkg).or_insert(line_no);
+        }
+        if let Some(pkg) = extract_quoted_after(line, "require(") {
+            found.entry(pkg).or_insert(line_no);
+        }
+    }
+
+    found
+}
+
+fn strip_rust_use_prefix(line: &str) -> Option<&str> {
+    if let Some(rest) = line.strip_prefix("use ") {
+        return Some(rest.trim_start());
+    }
+    if let Some(after_pub) = line.strip_prefix("pub") {
+        let after_pub = after_pub.trim_start();
+        let after_vis = if after_pub.starts_with('(') {
+            after_pub
+                .split_once(')')
+                .map(|(_, tail)| tail.trim_start())?
+        } else {
+            after_pub
+        };
+        if let Some(rest) = after_vis.strip_prefix("use ") {
+            return Some(rest.trim_start());
+        }
+    }
+    None
+}
+
+fn extract_leading_ident(s: &str) -> Option<String> {
+    let trimmed = s.trim_start().trim_start_matches("::");
+    let ident: String = trimmed
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    if ident.is_empty() { None } else { Some(ident) }
+}
+
+fn extract_rust_path_roots(line: &str) -> Vec<String> {
+    let mut roots = Vec::new();
+    let no_strings = strip_quoted_literals(line);
+    let bytes = no_strings.as_bytes();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b':' && bytes[i + 1] == b':' {
+            let mut start = i;
+            while start > 0 {
+                let b = bytes[start - 1];
+                if b.is_ascii_alphanumeric() || b == b'_' {
+                    start -= 1;
+                } else {
+                    break;
+                }
+            }
+            if start < i {
+                let preceded_by_colon = start >= 2 && &bytes[start - 2..start] == b"::";
+                if !preceded_by_colon {
+                    let root = &no_strings[start..i];
+                    if !matches!(root, "self" | "super" | "crate" | "std" | "core" | "alloc") {
+                        roots.push(root.to_string());
+                    }
+                }
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    roots
+}
+
+fn extract_quoted_after(line: &str, marker: &str) -> Option<String> {
+    let idx = line.find(marker)?;
+    let tail = line[idx + marker.len()..].trim_start();
+    let quote = tail.chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let inner = &tail[1..];
+    let end = inner.find(quote)?;
+    let pkg = &inner[..end];
+    let root = pkg.split('/').next().unwrap_or(pkg);
+    if root.is_empty() || root.starts_with('.') {
+        None
+    } else {
+        Some(root.to_string())
+    }
+}
+
+fn strip_quoted_literals(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    let mut in_quote = false;
+    while let Some(c) = chars.next() {
+        if in_quote {
+            if c == '\\' {
+                let _ = chars.next();
+            } else if c == '"' {
+                in_quote = false;
+                out.push(' ');
+            }
+        } else if c == '"' {
+            in_quote = true;
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn strip_comments_preserving_lines(content: &str) -> String {
+    let mut out = String::with_capacity(content.len());
+    let chars: Vec<char> = content.chars().collect();
+    let mut i = 0;
+    let mut in_block = false;
+    let mut in_string = false;
+
+    while i < chars.len() {
+        if in_block {
+            if chars[i] == '\n' {
+                out.push('\n');
+                i += 1;
+            } else if i + 1 < chars.len() && chars[i] == '*' && chars[i + 1] == '/' {
+                in_block = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+
+        if in_string {
+            let c = chars[i];
+            out.push(c);
+            if c == '\\' && i + 1 < chars.len() {
+                out.push(chars[i + 1]);
+                i += 2;
+            } else {
+                if c == '"' {
+                    in_string = false;
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        if chars[i] == '"' {
+            in_string = true;
+            out.push('"');
+            i += 1;
+        } else if i + 1 < chars.len() && chars[i] == '/' && chars[i + 1] == '/' {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+        } else if i + 1 < chars.len() && chars[i] == '/' && chars[i + 1] == '*' {
+            in_block = true;
+            i += 2;
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+
+    out
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    fn sample_manifest() -> CantusManifest {
+        let toml = r#"
+version = 1
+
+[project]
+name = "demo"
+watch_roots = ["crates/"]
+
+[[topic]]
+id = "core-arch"
+aka = ["架构"]
+
+[[contract]]
+id = "C-00"
+path = "docs/00.md"
+owns = ["core-arch"]
+paths = ["crates/core/"]
+summary = "Core is pure."
+invariants = ["No IO in core."]
+
+[[module]]
+name = "core"
+path = "crates/core/"
+role = "domain"
+allow_deps = []
+
+[[module]]
+name = "cli"
+path = "crates/cli/"
+role = "app"
+allow_deps = ["core"]
+
+[[import_rule]]
+name = "sqlite-only-in-taste"
+symbols = ["rusqlite"]
+allowed_paths = ["crates/cli/"]
+reason = "No SQLite in core."
+"#;
+        match CantusManifest::from_toml_str(toml) {
+            Ok(m) => m,
+            Err(e) => panic!("invalid sample manifest: {e}"),
+        }
+    }
+
+    fn base_snapshot() -> RepoSnapshot {
+        let mut snap = RepoSnapshot::default();
+        snap.existing_files.insert("docs/00.md".to_string());
+        snap.existing_files
+            .insert("crates/core/src/lib.rs".to_string());
+        snap.existing_files
+            .insert("crates/cli/src/main.rs".to_string());
+        snap.existing_dirs.insert("crates/".to_string());
+        snap.existing_dirs.insert("crates/core/".to_string());
+        snap.existing_dirs.insert("crates/cli/".to_string());
+        snap
+    }
+
+    #[test]
+    fn test_should_pass_clean_repo() {
+        let manifest = sample_manifest();
+        let mut snap = base_snapshot();
+        snap.module_edges.push(ModuleEdge {
+            from_module: "cli".to_string(),
+            to_module: "core".to_string(),
+            via: "crates/cli/Cargo.toml".to_string(),
+        });
+        snap.changed_files
+            .push("crates/core/src/lib.rs".to_string());
+
+        let report = validate_repo(&manifest, &snap);
+        assert!(report.ok);
+        assert_eq!(report.affected_contracts, vec!["C-00"]);
+        assert!(report.unmapped_changes.is_empty());
+    }
+
+    #[test]
+    fn test_should_catch_all_four_negative_injections() {
+        let mut manifest = sample_manifest();
+        // 1. Missing bound path
+        manifest.contract[0]
+            .paths
+            .push("crates/core/deleted.rs".to_string());
+        // 2. Duplicate topic owner
+        manifest.contract.push(crate::ContractDef {
+            id: "C-01".to_string(),
+            path: "docs/00.md".to_string(),
+            owns: vec!["core-arch".to_string()],
+            paths: vec!["crates/cli/".to_string()],
+            summary: "Dup".to_string(),
+            invariants: vec![],
+        });
+
+        let mut snap = base_snapshot();
+        // 3a. Forbidden module edge (core -> cli)
+        snap.module_edges.push(ModuleEdge {
+            from_module: "core".to_string(),
+            to_module: "cli".to_string(),
+            via: "crates/core/Cargo.toml".to_string(),
+        });
+        // 3b. Forbidden import symbol in core
+        snap.source_files.push(SourceFile {
+            path: "crates/core/src/lib.rs".to_string(),
+            content: "// rusqlite::Connection is ignored in comment\nuse rusqlite::Connection;\n"
+                .to_string(),
+        });
+        // 4. Unmapped changed file inside watch_roots
+        snap.changed_files
+            .push("crates/orphan/src/lib.rs".to_string());
+
+        let report = validate_repo(&manifest, &snap);
+        assert!(!report.ok);
+        let kinds: Vec<ViolationKind> = report.errors.iter().map(|v| v.kind).collect();
+        assert!(kinds.contains(&ViolationKind::MissingPath));
+        assert!(kinds.contains(&ViolationKind::DuplicateTopicOwner));
+        assert!(kinds.contains(&ViolationKind::ForbiddenModuleDep));
+        assert!(kinds.contains(&ViolationKind::ForbiddenImport));
+        assert_eq!(report.unmapped_changes, vec!["crates/orphan/src/lib.rs"]);
+    }
+
+    #[test]
+    fn test_should_ignore_comments_and_strings_when_scanning_imports() {
+        let code = r#"
+// use rusqlite::Connection;
+/* rusqlite::open() */
+const DOC: &str = "use rusqlite::Connection;";
+fn main() {}
+"#;
+        let symbols = scan_imported_symbols(code);
+        assert!(!symbols.contains_key("rusqlite"));
+    }
+
+    #[test]
+    fn test_should_detect_module_cycle() {
+        let mut manifest = sample_manifest();
+        manifest.module[0].allow_deps.push("cli".to_string());
+        let snap = base_snapshot();
+        let report = validate_repo(&manifest, &snap);
+        assert!(!report.ok);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|v| v.kind == ViolationKind::ModuleCycle)
+        );
+    }
+}

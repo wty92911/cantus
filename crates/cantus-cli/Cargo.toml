@@ -1,0 +1,28 @@
+[package]
+name = "cantus-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "Single-binary CLI for Cantus: engineering truth graph, prelude research, bounded hook context, and taste flywheel."
+
+[[bin]]
+name = "cantus"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+cantus-core.workspace = true
+cantus-taste.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
