@@ -274,13 +274,20 @@ fn print_terminal_map(model: &OverviewModel) {
     );
 
     println!("\nContract Tree");
-    let roots = contract_roots(&model.contracts);
-    for (idx, root) in roots.iter().enumerate() {
-        let is_last_root = idx + 1 == roots.len();
-        print_contract_branch(model, root, "", is_last_root, is_last_root);
-    }
-    if roots.is_empty() {
-        println!("  (no contracts)");
+    if has_contract_graph_errors(&model.health) {
+        println!(
+            "  (skipped: contract hierarchy contains duplicate IDs or cycles — fix `cantus check` errors first)"
+        );
+    } else {
+        let roots = contract_roots(&model.contracts);
+        let mut visited: BTreeSet<&str> = BTreeSet::new();
+        for (idx, root) in roots.iter().enumerate() {
+            let is_last_root = idx + 1 == roots.len();
+            print_contract_branch(model, root, "", is_last_root, is_last_root, &mut visited);
+        }
+        if roots.is_empty() {
+            println!("  (no contracts)");
+        }
     }
 
     println!("\nModule Topology");
@@ -373,13 +380,28 @@ fn contract_children<'a>(
     kids
 }
 
-fn print_contract_branch(
-    model: &OverviewModel,
-    contract: &ContractOverview,
+fn has_contract_graph_errors(health: &CheckReport) -> bool {
+    health.errors.iter().any(|e| {
+        matches!(
+            e.kind,
+            cantus_core::ViolationKind::ContractCycle
+                | cantus_core::ViolationKind::DuplicateContractId
+        )
+    })
+}
+
+fn print_contract_branch<'a>(
+    model: &'a OverviewModel,
+    contract: &'a ContractOverview,
     prefix: &str,
     is_last: bool,
     is_root: bool,
+    visited: &mut BTreeSet<&'a str>,
 ) {
+    if !visited.insert(contract.id.as_str()) {
+        println!("{prefix}└─ [{}] (cycle skipped)", contract.id);
+        return;
+    }
     let branch = if is_last { "└─" } else { "├─" };
     let inv = contract.invariants.len();
     let mut line = format!(
@@ -415,7 +437,7 @@ fn print_contract_branch(
     let children = contract_children(&model.contracts, &contract.id);
     for (idx, child) in children.iter().enumerate() {
         let last_child = idx + 1 == children.len();
-        print_contract_branch(model, child, &child_prefix, last_child, false);
+        print_contract_branch(model, child, &child_prefix, last_child, false, visited);
     }
 }
 
@@ -966,13 +988,21 @@ fn depth_of(
 
 fn render_contract_tree_section(model: &OverviewModel) -> String {
     let mut html = String::from(r#"<section id="contracts"><h2>Contract tree</h2>"#);
+    if has_contract_graph_errors(&model.health) {
+        html.push_str(
+            r#"<div class="card"><p>Contract hierarchy contains duplicate IDs or cycles. Run <code>cantus check</code> and fix structural errors before rendering the tree.</p></div>"#,
+        );
+        html.push_str("</section>");
+        return html;
+    }
     let roots = contract_roots(&model.contracts);
     if roots.is_empty() {
         html.push_str(r#"<p class="meta">No contracts declared.</p>"#);
     } else {
         html.push_str("<div>");
+        let mut visited: BTreeSet<&str> = BTreeSet::new();
         for root in roots {
-            html.push_str(&render_contract_card(model, root));
+            html.push_str(&render_contract_card(model, root, &mut visited));
         }
         html.push_str("</div>");
     }
@@ -980,7 +1010,17 @@ fn render_contract_tree_section(model: &OverviewModel) -> String {
     html
 }
 
-fn render_contract_card(model: &OverviewModel, contract: &ContractOverview) -> String {
+fn render_contract_card<'a>(
+    model: &'a OverviewModel,
+    contract: &'a ContractOverview,
+    visited: &mut BTreeSet<&'a str>,
+) -> String {
+    if !visited.insert(contract.id.as_str()) {
+        return format!(
+            r#"<div class="card"><p class="meta">[{}] cycle skipped</p></div>"#,
+            escape_html(&contract.id)
+        );
+    }
     let id = escape_html(&contract.id);
     let path = escape_html(&contract.path);
     let summary = escape_html(&contract.summary);
@@ -1009,7 +1049,7 @@ fn render_contract_card(model: &OverviewModel, contract: &ContractOverview) -> S
     if !children.is_empty() {
         card.push_str(r#"<div class="contract-children">"#);
         for child in children {
-            card.push_str(&render_contract_card(model, child));
+            card.push_str(&render_contract_card(model, child, visited));
         }
         card.push_str("</div>");
     }

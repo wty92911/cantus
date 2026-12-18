@@ -509,16 +509,19 @@ pub fn validate_repo(manifest: &CantusManifest, snapshot: &RepoSnapshot) -> Chec
     }
 
     let mut needs_recheck_set: BTreeSet<String> = BTreeSet::new();
+    let mut expanded: HashSet<&str> = HashSet::new();
     let mut queue: Vec<&str> = doc_changed_ids.iter().map(String::as_str).collect();
-    let mut seen_recheck: HashSet<&str> = queue.iter().copied().collect();
     while let Some(upstream) = queue.pop() {
+        if !expanded.insert(upstream) {
+            continue;
+        }
         if let Some(downstreams) = reverse_edges.get(upstream) {
             for &child in downstreams {
-                if seen_recheck.insert(child) {
-                    if !doc_changed_ids.contains(child) {
-                        needs_recheck_set.insert(child.to_string());
+                if child != upstream {
+                    needs_recheck_set.insert(child.to_string());
+                    if !expanded.contains(child) {
+                        queue.push(child);
                     }
-                    queue.push(child);
                 }
             }
         }
@@ -1298,6 +1301,12 @@ invariants = ["Peer invariant"]
         assert!(report2.ok);
         assert_eq!(report2.affected_contracts, vec!["ROOT-00"]);
         assert_eq!(report2.needs_recheck, vec!["CHILD-01", "PEER-02"]);
+
+        // Case 3: changing BOTH parent and child docs simultaneously STILL flags CHILD-01 for recheck.
+        snap.changed_files = vec!["docs/00.md".to_string(), "docs/01.md".to_string()];
+        let report3 = validate_repo(&manifest, &snap);
+        assert!(report3.ok);
+        assert_eq!(report3.needs_recheck, vec!["CHILD-01", "PEER-02"]);
     }
 
     #[test]

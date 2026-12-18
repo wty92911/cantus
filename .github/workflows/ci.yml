@@ -28,8 +28,26 @@ jobs:
       - name: Workspace tests
         run: cargo test --workspace
 
-      - name: Cantus self-check
-        run: cargo run --quiet -p cantus-cli -- check --strict
+      - name: Cantus self-check (with commit diff base)
+        shell: bash
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          BASE_SHA=""
+          if [ -n "$PR_BASE" ] && [ "$PR_BASE" != "0000000000000000000000000000000000000000" ]; then
+            BASE_SHA="$PR_BASE"
+          elif [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
+            BASE_SHA="$PUSH_BEFORE"
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            BASE_SHA="$(git rev-parse HEAD~1)"
+          fi
+
+          if [ -n "$BASE_SHA" ] && git rev-parse --verify "${BASE_SHA}^{commit}" >/dev/null 2>&1; then
+            cargo run --quiet -p cantus-cli -- check --base "$BASE_SHA" --strict
+          else
+            cargo run --quiet -p cantus-cli -- check --strict
+          fi
 
       - name: Verify research Spike cards
         run: cargo run --quiet -p cantus-cli -- research verify docs/research/spike-hook-latency.md
