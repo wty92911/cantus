@@ -494,12 +494,13 @@ fn dfs_cycle<'a>(
 }
 
 /// Deterministically extract imported root symbols -> first 1-based line number,
-/// skipping `//` comments, `/* ... */` block comments, and string literals.
+/// skipping `//` comments, `/* ... */` block comments, and string literals (including
+/// multi-line Rust raw strings `r#"..."#`).
 pub fn scan_imported_symbols(content: &str) -> HashMap<String, usize> {
     let mut found: HashMap<String, usize> = HashMap::new();
-    let stripped = strip_comments_preserving_lines(content);
+    let (no_comments, no_comments_or_strings) = strip_comments_and_strings(content);
 
-    for (idx, raw_line) in stripped.lines().enumerate() {
+    for (idx, raw_line) in no_comments_or_strings.lines().enumerate() {
         let line_no = idx + 1;
         let line = raw_line.trim();
         if line.is_empty() {
@@ -534,8 +535,12 @@ pub fn scan_imported_symbols(content: &str) -> HashMap<String, usize> {
         {
             found.entry(sym).or_insert(line_no);
         }
+    }
 
-        // JS/TS: `import ... from "pkg"` / `require("pkg")`
+    // JS/TS quoted imports: `import ... from "pkg"` / `require("pkg")`
+    for (idx, raw_line) in no_comments.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = raw_line.trim();
         if line.contains(" from ")
             && let Some(pkg) = extract_quoted_after(line, " from ")
         {
@@ -651,60 +656,164 @@ fn strip_quoted_literals(line: &str) -> String {
     out
 }
 
-fn strip_comments_preserving_lines(content: &str) -> String {
-    let mut out = String::with_capacity(content.len());
+fn strip_comments_and_strings(content: &str) -> (String, String) {
+    let mut no_comments = String::with_capacity(content.len());
+    let mut code_only = String::with_capacity(content.len());
     let chars: Vec<char> = content.chars().collect();
+    let len = chars.len();
     let mut i = 0;
-    let mut in_block = false;
-    let mut in_string = false;
 
-    while i < chars.len() {
-        if in_block {
-            if chars[i] == '\n' {
-                out.push('\n');
-                i += 1;
-            } else if i + 1 < chars.len() && chars[i] == '*' && chars[i + 1] == '/' {
-                in_block = false;
-                i += 2;
-            } else {
+    while i < len {
+        // Line comment `// ...`
+        if i + 1 < len && chars[i] == '/' && chars[i + 1] == '/' {
+            while i < len && chars[i] != '\n' {
                 i += 1;
             }
             continue;
         }
 
-        if in_string {
-            let c = chars[i];
-            out.push(c);
-            if c == '\\' && i + 1 < chars.len() {
-                out.push(chars[i + 1]);
-                i += 2;
-            } else {
-                if c == '"' {
-                    in_string = false;
+        // Block comment `/* ... */` (preserving newlines)
+        if i + 1 < len && chars[i] == '/' && chars[i + 1] == '*' {
+            i += 2;
+            while i < len {
+                if chars[i] == '\n' {
+                    no_comments.push('\n');
+                    code_only.push('\n');
+                    i += 1;
+                } else if i + 1 < len && chars[i] == '*' && chars[i + 1] == '/' {
+                    i += 2;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+
+        // Rust raw string literal: `r"..."`, `r#"..."#`, `br#"..."#`
+        if let Some((prefix_len, hashes)) = detect_rust_raw_string(&chars, i) {
+            for &ch in &chars[i..i + prefix_len] {
+                no_comments.push(ch);
+            }
+            code_only.push(' ');
+            i += prefix_len;
+            while i < len {
+                let c = chars[i];
+                no_comments.push(c);
+                if c == '\n' {
+                    code_only.push('\n');
+                }
+                if c == '"' && matches_hashes(&chars, i + 1, hashes) {
+                    for _ in 0..hashes {
+                        no_comments.push('#');
+                    }
+                    i += 1 + hashes;
+                    break;
                 }
                 i += 1;
             }
             continue;
         }
 
+        // Regular double-quoted string `"..."` (preserving newlines in `code_only`)
         if chars[i] == '"' {
-            in_string = true;
-            out.push('"');
+            no_comments.push('"');
+            code_only.push(' ');
             i += 1;
-        } else if i + 1 < chars.len() && chars[i] == '/' && chars[i + 1] == '/' {
-            while i < chars.len() && chars[i] != '\n' {
-                i += 1;
+            while i < len {
+                let c = chars[i];
+                no_comments.push(c);
+                if c == '\n' {
+                    code_only.push('\n');
+                    i += 1;
+                } else if c == '\\' && i + 1 < len {
+                    no_comments.push(chars[i + 1]);
+                    if chars[i + 1] == '\n' {
+                        code_only.push('\n');
+                    }
+                    i += 2;
+                } else {
+                    i += 1;
+                    if c == '"' {
+                        break;
+                    }
+                }
             }
-        } else if i + 1 < chars.len() && chars[i] == '/' && chars[i + 1] == '*' {
-            in_block = true;
-            i += 2;
-        } else {
-            out.push(chars[i]);
-            i += 1;
+            continue;
         }
+
+        // Char literal `'x'` or `'\''` (avoid mistaking Rust lifetime `'a` for a char literal)
+        if chars[i] == '\''
+            && let Some(end_idx) = detect_char_literal_end(&chars, i)
+        {
+            for &ch in &chars[i..=end_idx] {
+                no_comments.push(ch);
+            }
+            code_only.push(' ');
+            i = end_idx + 1;
+            continue;
+        }
+
+        let c = chars[i];
+        no_comments.push(c);
+        code_only.push(c);
+        i += 1;
     }
 
-    out
+    (no_comments, code_only)
+}
+
+fn detect_rust_raw_string(chars: &[char], idx: usize) -> Option<(usize, usize)> {
+    // Ensure not preceded by an identifier char (so `foo_r#""#` is not misparsed).
+    if idx > 0 && (chars[idx - 1].is_ascii_alphanumeric() || chars[idx - 1] == '_') {
+        return None;
+    }
+    let mut cursor = idx;
+    if chars.get(cursor) == Some(&'b') && chars.get(cursor + 1) == Some(&'r') {
+        cursor += 2;
+    } else if chars.get(cursor) == Some(&'r') {
+        cursor += 1;
+    } else {
+        return None;
+    }
+    let mut hashes = 0usize;
+    while chars.get(cursor) == Some(&'#') {
+        hashes += 1;
+        cursor += 1;
+    }
+    if chars.get(cursor) == Some(&'"') {
+        Some((cursor - idx + 1, hashes))
+    } else {
+        None
+    }
+}
+
+fn matches_hashes(chars: &[char], start: usize, count: usize) -> bool {
+    if start + count > chars.len() {
+        return false;
+    }
+    (0..count).all(|offset| chars[start + offset] == '#')
+}
+
+fn detect_char_literal_end(chars: &[char], idx: usize) -> Option<usize> {
+    if chars.get(idx + 1) == Some(&'\\') {
+        // Escaped char like `'\''` or `'\n'` or `'\x7f'`
+        let mut j = idx + 2;
+        while j < chars.len() && j <= idx + 6 {
+            if chars[j] == '\'' {
+                return Some(j);
+            }
+            if chars[j] == '\n' {
+                return None;
+            }
+            j += 1;
+        }
+        None
+    } else if chars.get(idx + 2) == Some(&'\'') && chars.get(idx + 1) != Some(&'\n') {
+        Some(idx + 2)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -833,12 +942,16 @@ reason = "No SQLite in core."
 
     #[test]
     fn test_should_ignore_comments_and_strings_when_scanning_imports() {
-        let code = r#"
+        let code = r####"
 // use rusqlite::Connection;
 /* rusqlite::open() */
 const DOC: &str = "use rusqlite::Connection;";
-fn main() {}
+const RAW: &str = r#"
+use rusqlite::Connection;
+let _ = rusqlite::Connection::open_in_memory();
 "#;
+fn main() {}
+"####;
         let symbols = scan_imported_symbols(code);
         assert!(!symbols.contains_key("rusqlite"));
     }
