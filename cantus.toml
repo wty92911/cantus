@@ -1,0 +1,98 @@
+# Cantus 自举真值清单（Schema v1 草案）
+#
+# 一份文件统一声明三件事：
+#   1. 活契约与精确路径绑定（只存读代码推不出的不变量、契约与非显然取舍）
+#   2. 模块依赖拓扑与符号作用域门禁（Agent 提案、人审图、CI 锁边）
+#   3. 机器可跑验收判据（Verifier）与品味文件入口
+#
+# 原则：
+#   - 精确文件或以 `/` 结尾的目录前缀，不使用脆弱 glob；路径不存在即报错。
+#   - 每个 topic 在全仓只能有一个 owner 文档，防止多头矛盾。
+#   - 本文件本身即架构契约，修改即表示架构边界变更。
+
+version = 1
+
+[project]
+name = "cantus"
+taste_file = ".cantus/taste.md"
+taste_db = ".cantus/taste.db"
+vendors_dir = ".vendors"
+# 下列路径下的源码变动若未命中任何 [[contract]].paths，会在 `cantus check` 中作为 unmapped_changes 提示
+watch_roots = ["crates/"]
+
+# ---------------------------------------------------------------------------
+# 一、主题词表（先声明后被 contract 引用，保证唯一权威）
+# ---------------------------------------------------------------------------
+[[topic]]
+id = "cantus-m0"
+aka = ["M0 边界", "定旋律", "总体架构", "CLI 契约", "cadre 咬合"]
+
+# ---------------------------------------------------------------------------
+# 二、活契约与精确路径绑定（PreToolUse Hook 按 paths 自动召回 ≤20 行）
+# ---------------------------------------------------------------------------
+[[contract]]
+id = "CANTUS-00"
+path = "docs/00-cantus-m0.md"
+owns = ["cantus-m0"]
+# 改这些路径前，Hook 自动向 Agent 注入本条的 summary + invariants，绝不塞全文
+paths = [
+  "cantus.toml",
+  "crates/",
+]
+summary = "Cantus 是零 LLM 依赖、Git 原生的工程真值与先验调研 CLI，彻底不碰 runner/worktree 调度，与 cadre 通过 JSON CLI 正交咬合。"
+invariants = [
+  "内核 100% 确定性、离线、零 LLM API 调用，不引入任何推理/SDK 依赖。",
+  "所有路径绑定必须精确匹配现有文件或 `/` 结尾目录，禁用 glob。",
+  "每个 topic 全仓仅允许一个 owner；历史归 Git，当前树只保留现行真值。",
+  "核心库 crate 强制 `#![forbid(unsafe_code)]`，错误使用 thiserror，禁止生产代码 unwrap/expect。",
+]
+
+# ---------------------------------------------------------------------------
+# 三、模块依赖拓扑（Score：单向无环，CI 静态校验）
+# ---------------------------------------------------------------------------
+[[module]]
+name = "cantus-core"
+path = "crates/cantus-core/"
+role = "domain"
+# 纯领域模型与校验逻辑：解析 cantus.toml、校验路径/主题唯一性/依赖规则、编译路径上下文
+allow_deps = []
+
+[[module]]
+name = "cantus-taste"
+path = "crates/cantus-taste/"
+role = "storage"
+# SQLite 品味账本：记录纠偏四元组、导出蒸馏素材、同步更新 taste.md
+allow_deps = ["cantus-core"]
+
+[[module]]
+name = "cantus-cli"
+path = "crates/cantus-cli/"
+role = "app"
+# 单二进制入口：CLI 子命令、Hook 协议适配、Git diff 影响面扫描、Prelude 脚手架
+allow_deps = ["cantus-core", "cantus-taste"]
+
+# 符号级隔离规则（借鉴 edge-runtime arch.toml）
+[[import_rule]]
+name = "sqlite-only-in-taste"
+symbols = ["rusqlite"]
+allowed_paths = ["crates/cantus-taste/"]
+reason = "SQLite 持久化驱动仅允许出现在 cantus-taste，领域校验层 cantus-core 必须保持纯内存无 IO 副作用。"
+
+[[import_rule]]
+name = "no-http-or-llm-clients-in-kernel"
+symbols = ["reqwest", "hyper", "async_openai", "anthropic"]
+allowed_paths = []
+reason = "Cantus 内核保持零网络与零 LLM 依赖；外部协作通过标准 CLI JSON 与宿主 Agent 完成。"
+
+# ---------------------------------------------------------------------------
+# 四、机器可跑验收判据（Verifier：与 cadre VER-9 直接对接）
+# ---------------------------------------------------------------------------
+[[verifier]]
+id = "rust-gates"
+cmd = "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace"
+required = true
+
+[[verifier]]
+id = "self-check"
+cmd = "cargo run --quiet -p cantus-cli -- check --strict"
+required = true

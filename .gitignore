@@ -1,0 +1,5 @@
+/target
+/.vendors
+/.cantus/taste.db
+/.cantus/audit/latest.json
+.DS_Store
