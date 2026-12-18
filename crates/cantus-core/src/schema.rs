@@ -58,7 +58,7 @@ pub struct ProjectConfig {
     /// Relative path to the local SQLite taste ledger.
     #[serde(default = "default_taste_db")]
     pub taste_db: String,
-    /// Relative path to the isolated `.vendors` directory for `cantus prelude`.
+    /// Relative path to the isolated `.vendors` directory for `cantus research`.
     #[serde(default = "default_vendors_dir")]
     pub vendors_dir: String,
     /// Directory prefixes whose source changes should be covered by at least one contract.

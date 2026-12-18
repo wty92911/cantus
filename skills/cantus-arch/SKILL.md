@@ -5,7 +5,7 @@ description: Architecture contract and module topology skill for Cantus. Use to 
 
 # Cantus Arch · 契约与模块边界设计
 
-把模糊目标收敛成极简的**活契约 + 模块依赖拓扑**，交由人类 Lead 花 2 分钟审图拍板，然后交给 CI 静态锁边（**T-01 架构克制**、**T-02 文档准入**）。
+把模糊目标收敛成极简的**活契约 + 模块依赖拓扑**，交由人类 Lead 花 2 分钟审图拍板，然后交给 CI 静态锁边（**T-01 职责边界优先**、**T-02 文档准入**）。
 
 ## 执行步骤
 
