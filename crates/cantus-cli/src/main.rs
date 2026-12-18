@@ -12,10 +12,10 @@ use std::process::ExitCode;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
-use crate::commands::{check, context, hook, init, prelude, show, taste};
+use crate::commands::{check, context, hook, init, research, show, taste};
 use crate::workspace::resolve_root;
 
-/// Cantus: zero-LLM, Git-native engineering truth graph, prelude research, bounded hook context, and taste flywheel.
+/// Cantus: zero-LLM, Git-native engineering truth manifest, research & spikes, bounded hook context, and taste ledger.
 #[derive(Debug, Parser)]
 #[command(name = "cantus", version, about)]
 struct Cli {
@@ -38,8 +38,8 @@ enum Command {
     Context(context::ContextArgs),
     /// Display a contract's metadata and full markdown document.
     Show(show::ShowArgs),
-    /// Mount an isolated `.vendors/` repo and scaffold a 1-page Study or Spike card.
-    Prelude(prelude::PreludeArgs),
+    /// Mount isolated `.vendors/` references, scaffold Study/Spike cards, and verify completion.
+    Research(research::ResearchArgs),
     /// Record human corrections, list entries, distill clusters, and promote rules to `.cantus/taste.md`.
     Taste(taste::TasteArgs),
     /// Install host hook or skill wiring (Claude Code, Cursor, or Codex).
@@ -72,9 +72,9 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
             let root = resolve_root(cli.root.as_deref(), false)?;
             show::run(&root, args)
         }
-        Command::Prelude(args) => {
+        Command::Research(args) => {
             let root = resolve_root(cli.root.as_deref(), false)?;
-            prelude::run(&root, args)
+            research::run(&root, args)
         }
         Command::Taste(args) => {
             let root = resolve_root(cli.root.as_deref(), false)?;

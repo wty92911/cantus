@@ -8,7 +8,7 @@ use anyhow::{Context, Result, anyhow};
 use cantus_taste::{NewTasteEntry, TasteStore};
 use clap::{Args, Subcommand};
 
-use crate::workspace::{load_manifest, load_taste_rules};
+use crate::workspace::{load_manifest, load_taste_rules, resolve_repo_path};
 
 /// Arguments for `cantus taste`.
 #[derive(Debug, Args)]
@@ -98,8 +98,8 @@ pub struct PromoteArgs {
 /// Execute `cantus taste`.
 pub fn run(root: &Path, args: &TasteArgs) -> Result<ExitCode> {
     let manifest = load_manifest(root)?;
-    let db_path = root.join(&manifest.project.taste_db);
-    let taste_md_path = root.join(&manifest.project.taste_file);
+    let db_path = resolve_repo_path(root, &manifest.project.taste_db)?;
+    let taste_md_path = resolve_repo_path(root, &manifest.project.taste_file)?;
 
     if let Some(parent) = db_path.parent() {
         fs::create_dir_all(parent)

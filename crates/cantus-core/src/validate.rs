@@ -6,15 +6,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::schema::{CantusManifest, SUPPORTED_MANIFEST_VERSION};
 
-/// Directed dependency edge observed between two workspace modules.
+/// Directed dependency edge observed between a module and a dependency package.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModuleEdge {
-    /// Dependent module name.
+    /// Dependent module name (matched by module path or package name).
     pub from_module: String,
-    /// Target module name.
+    /// Target package / module name (resolved real package name even if renamed in Cargo.toml).
     pub to_module: String,
-    /// Source of this edge (e.g. `Cargo.toml` or `cargo metadata`).
+    /// Source of this edge (e.g. `crates/cantus-cli/Cargo.toml`).
     pub via: String,
+    /// True when `to_module` is a member of the same workspace (must be registered in `[[module]]`).
+    #[serde(default)]
+    pub is_workspace_member: bool,
 }
 
 /// One source file supplied for deterministic import-boundary scanning.
@@ -33,7 +36,7 @@ pub struct RepoSnapshot {
     pub existing_files: BTreeSet<String>,
     /// Existing relative directory paths (normalized with trailing `/`).
     pub existing_dirs: BTreeSet<String>,
-    /// Observed workspace module dependency edges.
+    /// Observed workspace & external dependency edges.
     pub module_edges: Vec<ModuleEdge>,
     /// Source files scanned for symbol-level `[[import_rule]]` compliance.
     pub source_files: Vec<SourceFile>,
@@ -59,13 +62,13 @@ pub enum ViolationKind {
     DuplicateContractId,
     /// Duplicate module name.
     DuplicateModuleName,
-    /// `allow_deps` references an undeclared module.
+    /// `allow_deps` or a workspace dependency edge references an undeclared module.
     UnknownModuleDep,
     /// Observed dependency violates `allow_deps`.
     ForbiddenModuleDep,
     /// Module dependency graph contains a cycle.
     ModuleCycle,
-    /// Source file imports a symbol outside `allowed_paths`.
+    /// Source file or manifest imports a symbol outside `allowed_paths`.
     ForbiddenImport,
     /// Changed file inside `watch_roots` is not governed by any contract.
     UnmappedChange,
@@ -127,15 +130,18 @@ pub fn normalize_rel_path(path: &str) -> String {
     s
 }
 
-/// Return true if a pattern contains forbidden glob metacharacters or path traversal.
+/// Return true if a raw configured path contains forbidden glob metacharacters, absolute root,
+/// Windows drive prefix, backslashes, or traversal (`..`).
 pub fn has_forbidden_path_syntax(pattern: &str) -> bool {
     pattern.is_empty()
         || pattern.contains('*')
         || pattern.contains('?')
         || pattern.contains('[')
         || pattern.contains(']')
-        || pattern.contains("..")
+        || pattern.contains('\\')
         || pattern.starts_with('/')
+        || pattern.split('/').any(|seg| seg == "..")
+        || pattern.as_bytes().get(1) == Some(&b':')
 }
 
 /// Check whether `target_path` matches a Cantus exact file or `/` directory prefix pattern.
@@ -166,6 +172,24 @@ pub fn validate_repo(manifest: &CantusManifest, snapshot: &RepoSnapshot) -> Chec
         });
     }
 
+    // 0. Validate project configured paths against traversal/absolute syntax.
+    for (field, raw) in [
+        ("project.taste_file", manifest.project.taste_file.as_str()),
+        ("project.taste_db", manifest.project.taste_db.as_str()),
+        ("project.vendors_dir", manifest.project.vendors_dir.as_str()),
+    ] {
+        if has_forbidden_path_syntax(raw) {
+            errors.push(Violation {
+                kind: ViolationKind::InvalidPathPattern,
+                subject: field.to_string(),
+                message: format!(
+                    "project path `{raw}` uses forbidden absolute, glob, or traversal syntax"
+                ),
+                location: Some("cantus.toml".to_string()),
+            });
+        }
+    }
+
     // 1. Validate watch_roots syntax & existence.
     for root in &manifest.project.watch_roots {
         check_bound_path(root, "project.watch_roots", snapshot, &mut errors, true);
@@ -186,28 +210,30 @@ pub fn validate_repo(manifest: &CantusManifest, snapshot: &RepoSnapshot) -> Chec
             });
         }
 
-        // Contract's own markdown file must exist as a file.
-        let doc_path = normalize_rel_path(&contract.path);
-        if has_forbidden_path_syntax(&doc_path) || doc_path.ends_with('/') {
+        // Validate RAW contract doc path BEFORE normalization so `/etc/passwd` is rejected.
+        if has_forbidden_path_syntax(&contract.path) || contract.path.ends_with('/') {
             errors.push(Violation {
                 kind: ViolationKind::InvalidPathPattern,
                 subject: contract.id.clone(),
                 message: format!(
-                    "contract `{}` doc path `{}` must be an exact file path",
+                    "contract `{}` doc path `{}` must be a clean repo-relative file path",
                     contract.id, contract.path
                 ),
                 location: Some(contract.path.clone()),
             });
-        } else if !snapshot.existing_files.contains(&doc_path) {
-            errors.push(Violation {
-                kind: ViolationKind::MissingPath,
-                subject: contract.id.clone(),
-                message: format!(
-                    "contract `{}` markdown file `{}` does not exist",
-                    contract.id, doc_path
-                ),
-                location: Some(doc_path),
-            });
+        } else {
+            let doc_path = normalize_rel_path(&contract.path);
+            if !snapshot.existing_files.contains(&doc_path) {
+                errors.push(Violation {
+                    kind: ViolationKind::MissingPath,
+                    subject: contract.id.clone(),
+                    message: format!(
+                        "contract `{}` markdown file `{}` does not exist",
+                        contract.id, doc_path
+                    ),
+                    location: Some(doc_path),
+                });
+            }
         }
 
         // Topic declarations and unique owner enforcement.
@@ -276,31 +302,75 @@ pub fn validate_repo(manifest: &CantusManifest, snapshot: &RepoSnapshot) -> Chec
 
     detect_module_cycles(&modules_by_name, &mut errors);
 
-    for edge in &snapshot.module_edges {
-        if let Some(from_mod) = modules_by_name.get(edge.from_module.as_str())
-            && modules_by_name.contains_key(edge.to_module.as_str())
-            && edge.from_module != edge.to_module
-            && !from_mod.allow_deps.iter().any(|d| d == &edge.to_module)
-        {
-            errors.push(Violation {
-                kind: ViolationKind::ForbiddenModuleDep,
-                subject: edge.from_module.clone(),
-                message: format!(
-                    "module `{}` depends on `{}` (via {}), which is not permitted by allow_deps {:?}",
-                    edge.from_module, edge.to_module, edge.via, from_mod.allow_deps
-                ),
-                location: Some(edge.via.clone()),
-            });
-        }
-    }
-
-    // 4. Validate import_rule syntax, allowed_paths existence, and scan source files.
+    // 4. Validate import_rule syntax & allowed_paths existence first.
     for rule in &manifest.import_rule {
         for allowed in &rule.allowed_paths {
             check_bound_path(allowed, &rule.name, snapshot, &mut errors, false);
         }
     }
 
+    // Check observed module edges against BOTH `allow_deps` AND `[[import_rule]]`
+    // (closing the Cargo.toml unused/renamed dependency loophole).
+    for edge in &snapshot.module_edges {
+        let edge_via = normalize_rel_path(&edge.via);
+
+        if let Some(from_mod) = modules_by_name.get(edge.from_module.as_str()) {
+            if edge.from_module != edge.to_module {
+                if modules_by_name.contains_key(edge.to_module.as_str()) {
+                    if !from_mod.allow_deps.iter().any(|d| d == &edge.to_module) {
+                        errors.push(Violation {
+                            kind: ViolationKind::ForbiddenModuleDep,
+                            subject: edge.from_module.clone(),
+                            message: format!(
+                                "module `{}` depends on `{}` (via {}), which is not permitted by allow_deps {:?}",
+                                edge.from_module, edge.to_module, edge.via, from_mod.allow_deps
+                            ),
+                            location: Some(edge.via.clone()),
+                        });
+                    }
+                } else if edge.is_workspace_member {
+                    errors.push(Violation {
+                        kind: ViolationKind::UnknownModuleDep,
+                        subject: edge.from_module.clone(),
+                        message: format!(
+                            "module `{}` depends on unregistered workspace crate `{}` (via {}); register it in [[module]] or remove the dependency",
+                            edge.from_module, edge.to_module, edge.via
+                        ),
+                        location: Some(edge.via.clone()),
+                    });
+                }
+            }
+        }
+
+        // Enforce symbol-level `[[import_rule]]` on resolved package dependencies too
+        // (normalize `-` vs `_` so Rust crate names like `async-openai` match `async_openai`).
+        let normalized_dep = edge.to_module.replace('-', "_");
+        for rule in &manifest.import_rule {
+            let is_allowed = rule
+                .allowed_paths
+                .iter()
+                .any(|p| path_matches_pattern(&edge_via, p));
+            if is_allowed {
+                continue;
+            }
+            for sym in &rule.symbols {
+                let normalized_sym = sym.replace('-', "_");
+                if edge.to_module == *sym || normalized_dep == normalized_sym {
+                    errors.push(Violation {
+                        kind: ViolationKind::ForbiddenImport,
+                        subject: rule.name.clone(),
+                        message: format!(
+                            "package `{}` declared as dependency outside allowed_paths {:?}: {}",
+                            edge.to_module, rule.allowed_paths, rule.reason
+                        ),
+                        location: Some(edge.via.clone()),
+                    });
+                }
+            }
+        }
+    }
+
+    // Scan source files for symbol-level `[[import_rule]]` compliance.
     for src in &snapshot.source_files {
         let norm_path = normalize_rel_path(&src.path);
         let imported = scan_imported_symbols(&src.content);
@@ -390,19 +460,19 @@ fn check_bound_path(
     errors: &mut Vec<Violation>,
     require_dir: bool,
 ) {
-    let norm = normalize_rel_path(raw);
     if has_forbidden_path_syntax(raw) {
         errors.push(Violation {
             kind: ViolationKind::InvalidPathPattern,
             subject: subject.to_string(),
             message: format!(
-                "path `{raw}` uses forbidden glob or traversal syntax; use exact files or `/` directory prefixes"
+                "path `{raw}` uses forbidden glob, absolute, or traversal syntax; use exact repo-relative files or `/` directory prefixes"
             ),
             location: Some(raw.to_string()),
         });
         return;
     }
 
+    let norm = normalize_rel_path(raw);
     if require_dir && !norm.ends_with('/') {
         errors.push(Violation {
             kind: ViolationKind::InvalidPathPattern,
@@ -438,7 +508,6 @@ fn detect_module_cycles(
     modules: &BTreeMap<&str, &crate::schema::ModuleDef>,
     errors: &mut Vec<Violation>,
 ) {
-    // 0 = unvisited, 1 = visiting, 2 = visited
     let mut state: HashMap<&str, u8> = HashMap::new();
     let mut reported: HashSet<String> = HashSet::new();
 
@@ -507,7 +576,6 @@ pub fn scan_imported_symbols(content: &str) -> HashMap<String, usize> {
             continue;
         }
 
-        // Rust: `use foo::...`, `pub use foo::...`, `extern crate foo;`
         if let Some(rest) = strip_rust_use_prefix(line) {
             if let Some(sym) = extract_leading_ident(rest) {
                 found.entry(sym).or_insert(line_no);
@@ -518,12 +586,10 @@ pub fn scan_imported_symbols(content: &str) -> HashMap<String, usize> {
             found.entry(sym).or_insert(line_no);
         }
 
-        // Rust qualified path calls: `rusqlite::Connection`
         for sym in extract_rust_path_roots(line) {
             found.entry(sym).or_insert(line_no);
         }
 
-        // Python: `from foo.bar import ...` or `import foo, bar`
         if let Some(rest) = line.strip_prefix("from ")
             && rest.contains(" import ")
             && let Some(sym) = extract_leading_ident(rest)
@@ -537,7 +603,6 @@ pub fn scan_imported_symbols(content: &str) -> HashMap<String, usize> {
         }
     }
 
-    // JS/TS quoted imports: `import ... from "pkg"` / `require("pkg")`
     for (idx, raw_line) in no_comments.lines().enumerate() {
         let line_no = idx + 1;
         let line = raw_line.trim();
@@ -585,8 +650,7 @@ fn extract_leading_ident(s: &str) -> Option<String> {
 
 fn extract_rust_path_roots(line: &str) -> Vec<String> {
     let mut roots = Vec::new();
-    let no_strings = strip_quoted_literals(line);
-    let bytes = no_strings.as_bytes();
+    let bytes = line.as_bytes();
     let mut i = 0;
     while i + 1 < bytes.len() {
         if bytes[i] == b':' && bytes[i + 1] == b':' {
@@ -602,7 +666,7 @@ fn extract_rust_path_roots(line: &str) -> Vec<String> {
             if start < i {
                 let preceded_by_colon = start >= 2 && &bytes[start - 2..start] == b"::";
                 if !preceded_by_colon {
-                    let root = &no_strings[start..i];
+                    let root = &line[start..i];
                     if !matches!(root, "self" | "super" | "crate" | "std" | "core" | "alloc") {
                         roots.push(root.to_string());
                     }
@@ -634,28 +698,6 @@ fn extract_quoted_after(line: &str, marker: &str) -> Option<String> {
     }
 }
 
-fn strip_quoted_literals(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut chars = line.chars().peekable();
-    let mut in_quote = false;
-    while let Some(c) = chars.next() {
-        if in_quote {
-            if c == '\\' {
-                let _ = chars.next();
-            } else if c == '"' {
-                in_quote = false;
-                out.push(' ');
-            }
-        } else if c == '"' {
-            in_quote = true;
-            out.push(' ');
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
 fn strip_comments_and_strings(content: &str) -> (String, String) {
     let mut no_comments = String::with_capacity(content.len());
     let mut code_only = String::with_capacity(content.len());
@@ -664,7 +706,6 @@ fn strip_comments_and_strings(content: &str) -> (String, String) {
     let mut i = 0;
 
     while i < len {
-        // Line comment `// ...`
         if i + 1 < len && chars[i] == '/' && chars[i + 1] == '/' {
             while i < len && chars[i] != '\n' {
                 i += 1;
@@ -672,7 +713,6 @@ fn strip_comments_and_strings(content: &str) -> (String, String) {
             continue;
         }
 
-        // Block comment `/* ... */` (preserving newlines)
         if i + 1 < len && chars[i] == '/' && chars[i + 1] == '*' {
             i += 2;
             while i < len {
@@ -690,7 +730,6 @@ fn strip_comments_and_strings(content: &str) -> (String, String) {
             continue;
         }
 
-        // Rust raw string literal: `r"..."`, `r#"..."#`, `br#"..."#`
         if let Some((prefix_len, hashes)) = detect_rust_raw_string(&chars, i) {
             for &ch in &chars[i..i + prefix_len] {
                 no_comments.push(ch);
@@ -715,7 +754,6 @@ fn strip_comments_and_strings(content: &str) -> (String, String) {
             continue;
         }
 
-        // Regular double-quoted string `"..."` (preserving newlines in `code_only`)
         if chars[i] == '"' {
             no_comments.push('"');
             code_only.push(' ');
@@ -742,7 +780,6 @@ fn strip_comments_and_strings(content: &str) -> (String, String) {
             continue;
         }
 
-        // Char literal `'x'` or `'\''` (avoid mistaking Rust lifetime `'a` for a char literal)
         if chars[i] == '\''
             && let Some(end_idx) = detect_char_literal_end(&chars, i)
         {
@@ -764,7 +801,6 @@ fn strip_comments_and_strings(content: &str) -> (String, String) {
 }
 
 fn detect_rust_raw_string(chars: &[char], idx: usize) -> Option<(usize, usize)> {
-    // Ensure not preceded by an identifier char (so `foo_r#""#` is not misparsed).
     if idx > 0 && (chars[idx - 1].is_ascii_alphanumeric() || chars[idx - 1] == '_') {
         return None;
     }
@@ -797,7 +833,6 @@ fn matches_hashes(chars: &[char], start: usize, count: usize) -> bool {
 
 fn detect_char_literal_end(chars: &[char], idx: usize) -> Option<usize> {
     if chars.get(idx + 1) == Some(&'\\') {
-        // Escaped char like `'\''` or `'\n'` or `'\x7f'`
         let mut j = idx + 2;
         while j < chars.len() && j <= idx + 6 {
             if chars[j] == '\'' {
@@ -854,15 +889,12 @@ role = "app"
 allow_deps = ["core"]
 
 [[import_rule]]
-name = "sqlite-only-in-taste"
+name = "sqlite-only-in-cli"
 symbols = ["rusqlite"]
 allowed_paths = ["crates/cli/"]
 reason = "No SQLite in core."
 "#;
-        match CantusManifest::from_toml_str(toml) {
-            Ok(m) => m,
-            Err(e) => panic!("invalid sample manifest: {e}"),
-        }
+        CantusManifest::from_toml_str(toml).unwrap()
     }
 
     fn base_snapshot() -> RepoSnapshot {
@@ -886,6 +918,7 @@ reason = "No SQLite in core."
             from_module: "cli".to_string(),
             to_module: "core".to_string(),
             via: "crates/cli/Cargo.toml".to_string(),
+            is_workspace_member: true,
         });
         snap.changed_files
             .push("crates/core/src/lib.rs".to_string());
@@ -899,11 +932,9 @@ reason = "No SQLite in core."
     #[test]
     fn test_should_catch_all_four_negative_injections() {
         let mut manifest = sample_manifest();
-        // 1. Missing bound path
         manifest.contract[0]
             .paths
             .push("crates/core/deleted.rs".to_string());
-        // 2. Duplicate topic owner
         manifest.contract.push(crate::ContractDef {
             id: "C-01".to_string(),
             path: "docs/00.md".to_string(),
@@ -914,19 +945,17 @@ reason = "No SQLite in core."
         });
 
         let mut snap = base_snapshot();
-        // 3a. Forbidden module edge (core -> cli)
         snap.module_edges.push(ModuleEdge {
             from_module: "core".to_string(),
             to_module: "cli".to_string(),
             via: "crates/core/Cargo.toml".to_string(),
+            is_workspace_member: true,
         });
-        // 3b. Forbidden import symbol in core
         snap.source_files.push(SourceFile {
             path: "crates/core/src/lib.rs".to_string(),
             content: "// rusqlite::Connection is ignored in comment\nuse rusqlite::Connection;\n"
                 .to_string(),
         });
-        // 4. Unmapped changed file inside watch_roots
         snap.changed_files
             .push("crates/orphan/src/lib.rs".to_string());
 
@@ -938,6 +967,56 @@ reason = "No SQLite in core."
         assert!(kinds.contains(&ViolationKind::ForbiddenModuleDep));
         assert!(kinds.contains(&ViolationKind::ForbiddenImport));
         assert_eq!(report.unmapped_changes, vec!["crates/orphan/src/lib.rs"]);
+    }
+
+    #[test]
+    fn test_should_catch_cargo_dep_import_rule_and_unregistered_workspace_dep() {
+        let manifest = sample_manifest();
+        let mut snap = base_snapshot();
+        // Unused/renamed `rusqlite` declared in core's Cargo.toml must fail even with no source `use`.
+        snap.module_edges.push(ModuleEdge {
+            from_module: "core".to_string(),
+            to_module: "rusqlite".to_string(),
+            via: "crates/core/Cargo.toml".to_string(),
+            is_workspace_member: false,
+        });
+        // Dependency on unregistered workspace crate must fail.
+        snap.module_edges.push(ModuleEdge {
+            from_module: "cli".to_string(),
+            to_module: "secret-internal".to_string(),
+            via: "crates/cli/Cargo.toml".to_string(),
+            is_workspace_member: true,
+        });
+
+        let report = validate_repo(&manifest, &snap);
+        assert!(!report.ok);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|v| v.kind == ViolationKind::ForbiddenImport)
+        );
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|v| v.kind == ViolationKind::UnknownModuleDep)
+        );
+    }
+
+    #[test]
+    fn test_should_reject_absolute_contract_doc_path() {
+        let mut manifest = sample_manifest();
+        manifest.contract[0].path = "/docs/00.md".to_string();
+        let snap = base_snapshot();
+        let report = validate_repo(&manifest, &snap);
+        assert!(!report.ok);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|v| v.kind == ViolationKind::InvalidPathPattern)
+        );
     }
 
     #[test]

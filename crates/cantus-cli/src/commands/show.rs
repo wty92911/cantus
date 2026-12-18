@@ -9,7 +9,7 @@ use cantus_core::ContractDef;
 use clap::Args;
 use serde::Serialize;
 
-use crate::workspace::load_manifest;
+use crate::workspace::{load_manifest, resolve_repo_path};
 
 /// Arguments for `cantus show`.
 #[derive(Debug, Args)]
@@ -58,7 +58,7 @@ pub fn run(root: &Path, args: &ShowArgs) -> Result<ExitCode> {
             }
         })?;
 
-    let doc_path = root.join(&contract.path);
+    let doc_path = resolve_repo_path(root, &contract.path)?;
     let content = fs::read_to_string(&doc_path)
         .with_context(|| format!("failed to read contract document `{}`", doc_path.display()))?;
 

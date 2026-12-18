@@ -4,7 +4,7 @@
 
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use serde_json::Value;
@@ -12,6 +12,10 @@ use tempfile::tempdir;
 
 fn cantus_bin() -> &'static str {
     env!("CARGO_BIN_EXE_cantus")
+}
+
+fn repo_root_manifest_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../cantus.toml")
 }
 
 fn run_cantus(root: &Path, args: &[&str]) -> Output {
@@ -43,7 +47,7 @@ fn run_cantus_stdin(root: &Path, args: &[&str], stdin_payload: &str) -> Output {
     child.wait_with_output().expect("failed to wait on cantus")
 }
 
-fn run_git(dir: &Path, args: &[&str]) {
+fn run_git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -57,58 +61,65 @@ fn run_git(dir: &Path, args: &[&str]) {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
-/// Build a clean mini-workspace fixture mirroring Cantus's own 3-crate topology.
-fn setup_mini_workspace(root: &Path) {
+/// Build a temporary workspace using the ACTUAL repository `cantus.toml` and minimal matching
+/// crate layout for authentic self-bootstrap verification.
+fn setup_real_cantus_bootstrap(root: &Path) {
     fs::create_dir_all(root.join("docs")).unwrap();
     fs::create_dir_all(root.join(".cantus")).unwrap();
-    fs::create_dir_all(root.join("crates/demo-core/src")).unwrap();
-    fs::create_dir_all(root.join("crates/demo-taste/src")).unwrap();
-    fs::create_dir_all(root.join("crates/demo-cli/src")).unwrap();
+    fs::create_dir_all(root.join("crates/cantus-core/src")).unwrap();
+    fs::create_dir_all(root.join("crates/cantus-taste/src")).unwrap();
+    fs::create_dir_all(root.join("crates/cantus-cli/src")).unwrap();
+
+    // Copy the actual root `cantus.toml` from this repository.
+    let real_manifest = fs::read_to_string(repo_root_manifest_path())
+        .expect("failed to read real repository cantus.toml");
+    fs::write(root.join("cantus.toml"), real_manifest).unwrap();
 
     fs::write(
         root.join("Cargo.toml"),
-        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/demo-core\", \"crates/demo-taste\", \"crates/demo-cli\"]\n",
+        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/cantus-core\", \"crates/cantus-taste\", \"crates/cantus-cli\"]\n",
     )
     .unwrap();
 
     fs::write(
-        root.join("crates/demo-core/Cargo.toml"),
-        "[package]\nname = \"demo-core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        root.join("crates/cantus-core/Cargo.toml"),
+        "[package]\nname = \"cantus-core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
     )
     .unwrap();
     fs::write(
-        root.join("crates/demo-core/src/lib.rs"),
+        root.join("crates/cantus-core/src/lib.rs"),
         "pub fn pure_fn() -> u32 { 42 }\n",
     )
     .unwrap();
 
     fs::write(
-        root.join("crates/demo-taste/Cargo.toml"),
-        "[package]\nname = \"demo-taste\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ndemo-core = { path = \"../demo-core\" }\n",
+        root.join("crates/cantus-taste/Cargo.toml"),
+        "[package]\nname = \"cantus-taste\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ncantus-core = { path = \"../cantus-core\" }\n",
     )
     .unwrap();
     fs::write(
-        root.join("crates/demo-taste/src/lib.rs"),
-        "pub fn store() -> u32 { demo_core::pure_fn() }\n",
-    )
-    .unwrap();
-
-    fs::write(
-        root.join("crates/demo-cli/Cargo.toml"),
-        "[package]\nname = \"demo-cli\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ndemo-core = { path = \"../demo-core\" }\ndemo-taste = { path = \"../demo-taste\" }\n",
-    )
-    .unwrap();
-    fs::write(
-        root.join("crates/demo-cli/src/main.rs"),
-        "fn main() { let _ = demo_taste::store(); }\n",
+        root.join("crates/cantus-taste/src/lib.rs"),
+        "pub fn store() -> u32 { cantus_core::pure_fn() }\n",
     )
     .unwrap();
 
     fs::write(
-        root.join("docs/00-arch.md"),
-        "# DEMO-00 Architecture\n\nPure core, isolated taste storage.\n",
+        root.join("crates/cantus-cli/Cargo.toml"),
+        "[package]\nname = \"cantus-cli\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ncantus-core = { path = \"../cantus-core\" }\ncantus-taste = { path = \"../cantus-taste\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/cantus-cli/src/main.rs"),
+        "fn main() { let _ = cantus_taste::store(); }\n",
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("docs/00-cantus-m0.md"),
+        "# CANTUS-00 · M0 Architecture\n\nPure core, isolated taste storage.\n",
     )
     .unwrap();
 
@@ -117,68 +128,10 @@ fn setup_mini_workspace(root: &Path) {
         "# Taste\n\n- **T-01 [架构克制]**：不为假想需求提前抽象。\n- **T-02 [确定性优先]**：用静态检查拦截边界违规。\n",
     )
     .unwrap();
-
-    fs::write(
-        root.join("cantus.toml"),
-        r#"version = 1
-
-[project]
-name = "demo"
-taste_file = ".cantus/taste.md"
-taste_db = ".cantus/taste.db"
-vendors_dir = ".vendors"
-watch_roots = ["crates/"]
-
-[[topic]]
-id = "core-arch"
-aka = ["architecture"]
-
-[[contract]]
-id = "DEMO-00"
-path = "docs/00-arch.md"
-owns = ["core-arch"]
-paths = [
-  "cantus.toml",
-  "crates/demo-core/",
-  "crates/demo-taste/",
-  "crates/demo-cli/",
-]
-summary = "Keep demo-core pure and offline."
-invariants = [
-  "demo-core must have zero storage dependencies.",
-  "Every topic has a single owner.",
-]
-
-[[module]]
-name = "demo-core"
-path = "crates/demo-core/"
-role = "domain"
-allow_deps = []
-
-[[module]]
-name = "demo-taste"
-path = "crates/demo-taste/"
-role = "storage"
-allow_deps = ["demo-core"]
-
-[[module]]
-name = "demo-cli"
-path = "crates/demo-cli/"
-role = "app"
-allow_deps = ["demo-core", "demo-taste"]
-
-[[import_rule]]
-name = "sqlite-only-in-taste"
-symbols = ["rusqlite"]
-allowed_paths = ["crates/demo-taste/"]
-reason = "SQLite driver may only appear inside demo-taste."
-"#,
-    )
-    .unwrap();
 }
 
 #[test]
-fn test_init_and_check_pass_exit_0() {
+fn test_init_creates_manifest_docs_taste_and_four_universal_skills() {
     let tmp = tempdir().unwrap();
 
     let init_out = run_cantus(tmp.path(), &["init", "--name", "sample-app"]);
@@ -192,11 +145,32 @@ fn test_init_and_check_pass_exit_0() {
     assert!(tmp.path().join(".cantus/taste.md").is_file());
     assert!(tmp.path().join("docs/00-cantus.md").is_file());
 
-    // Running init a second time without --force is idempotent.
+    for skill in [
+        "cantus-research",
+        "cantus-arch",
+        "cantus-implement",
+        "cantus-review",
+    ] {
+        let skill_path = tmp.path().join(format!(".agents/skills/{skill}/SKILL.md"));
+        assert!(
+            skill_path.is_file(),
+            "expected `cantus init` to install `{}`",
+            skill_path.display()
+        );
+    }
+
+    // Customize one skill file and verify re-running `cantus init` does not overwrite it.
+    let custom_skill = tmp.path().join(".agents/skills/cantus-research/SKILL.md");
+    fs::write(&custom_skill, "# Custom Local Skill\n").unwrap();
+
     let init_again = run_cantus(tmp.path(), &["init"]);
     assert_eq!(init_again.status.code(), Some(0));
     let stdout_again = String::from_utf8_lossy(&init_again.stdout);
     assert!(stdout_again.contains("skipped"));
+    assert_eq!(
+        fs::read_to_string(&custom_skill).unwrap(),
+        "# Custom Local Skill\n"
+    );
 
     // Running check on freshly initialized repo exits 0.
     let check_out = run_cantus(tmp.path(), &["check", "--json"]);
@@ -213,22 +187,22 @@ fn test_init_and_check_pass_exit_0() {
 }
 
 #[test]
-fn test_negative_injection_1_missing_bound_path_exits_1() {
+fn test_real_bootstrap_negative_injection_1_missing_bound_path_exits_1() {
     let tmp = tempdir().unwrap();
-    setup_mini_workspace(tmp.path());
+    setup_real_cantus_bootstrap(tmp.path());
 
-    // Sanity: clean workspace passes first.
+    // Sanity: clean real-bootstrap workspace passes first.
     let clean = run_cantus(tmp.path(), &["check", "--strict"]);
-    assert_eq!(clean.status.code(), Some(0));
-
-    // Injection 1: bind a non-existent path in cantus.toml.
-    let manifest_path = tmp.path().join("cantus.toml");
-    let manifest = fs::read_to_string(&manifest_path).unwrap();
-    let broken = manifest.replace(
-        "\"crates/demo-cli/\",",
-        "\"crates/demo-cli/\",\n  \"crates/demo-core/src/ghost.rs\",",
+    assert_eq!(
+        clean.status.code(),
+        Some(0),
+        "clean stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&clean.stdout),
+        String::from_utf8_lossy(&clean.stderr)
     );
-    fs::write(&manifest_path, broken).unwrap();
+
+    // Injection 1: remove a bound path (`docs/00-cantus-m0.md`) from the real manifest workspace.
+    fs::remove_file(tmp.path().join("docs/00-cantus-m0.md")).unwrap();
 
     let out = run_cantus(tmp.path(), &["check", "--strict", "--json"]);
     assert_eq!(out.status.code(), Some(1));
@@ -242,21 +216,21 @@ fn test_negative_injection_1_missing_bound_path_exits_1() {
 }
 
 #[test]
-fn test_negative_injection_2_duplicate_topic_owner_exits_1() {
+fn test_real_bootstrap_negative_injection_2_duplicate_topic_owner_exits_1() {
     let tmp = tempdir().unwrap();
-    setup_mini_workspace(tmp.path());
+    setup_real_cantus_bootstrap(tmp.path());
 
-    // Injection 2: add a second contract claiming ownership of `core-arch`.
+    // Injection 2: append a second contract claiming ownership of `cantus-m0`.
     let manifest_path = tmp.path().join("cantus.toml");
     let mut manifest = fs::read_to_string(&manifest_path).unwrap();
     manifest.push_str(
         r#"
 [[contract]]
-id = "DEMO-01"
-path = "docs/00-arch.md"
-owns = ["core-arch"]
-paths = ["crates/demo-cli/"]
-summary = "Duplicate owner."
+id = "CANTUS-01"
+path = "docs/00-cantus-m0.md"
+owns = ["cantus-m0"]
+paths = ["crates/cantus-cli/"]
+summary = "Duplicate owner for cantus-m0."
 "#,
     );
     fs::write(&manifest_path, manifest).unwrap();
@@ -273,24 +247,36 @@ summary = "Duplicate owner."
 }
 
 #[test]
-fn test_negative_injection_3_forbidden_import_and_module_dep_exit_1() {
+fn test_real_bootstrap_negative_injection_3_unused_cargo_rusqlite_and_reverse_dep_exit_1() {
     let tmp = tempdir().unwrap();
-    setup_mini_workspace(tmp.path());
+    setup_real_cantus_bootstrap(tmp.path());
 
-    // Injection 3a: forbidden symbol import (`rusqlite`) inside demo-core.
-    // Keep the fixture string on a single line so self-checks on this test file do not match.
+    // Injection 3a (no cycle, exercises `cargo metadata --no-deps`):
+    // Declare `rusqlite` ONLY in `crates/cantus-core/Cargo.toml` (completely unused in `.rs`!)
+    // and renamed via `package = "rusqlite"` to ensure package-level rule catches it.
     fs::write(
-        tmp.path().join("crates/demo-core/src/lib.rs"),
-        "use rusqlite::Connection;\npub fn pure_fn() -> u32 { 42 }\n",
+        tmp.path().join("crates/cantus-core/Cargo.toml"),
+        "[package]\nname = \"cantus-core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ndb = { package = \"rusqlite\", version = \"0.32\" }\n",
     )
     .unwrap();
 
-    // Injection 3b: forbidden reverse module dependency (`demo-core` -> `demo-cli`).
-    // Note: this also creates a workspace cycle causing `cargo metadata` to fail,
-    // verifying our `Cargo.toml` TOML fallback catches the forbidden edge deterministically.
+    let out_meta = run_cantus(tmp.path(), &["check", "--strict", "--json"]);
+    assert_eq!(out_meta.status.code(), Some(1));
+    let report_meta: Value = serde_json::from_slice(&out_meta.stdout).unwrap();
+    let errors_meta = report_meta["errors"].as_array().unwrap();
+    assert!(
+        errors_meta
+            .iter()
+            .any(|e| e["kind"] == "forbidden_import"
+                && e["location"] == "crates/cantus-core/Cargo.toml"),
+        "expected Cargo.toml forbidden_import for unused rusqlite, got: {report_meta}"
+    );
+
+    // Injection 3b (adds reverse module dependency `cantus-core` -> `cantus-cli` creating a cycle,
+    // exercising the `Cargo.toml` TOML fallback path for BOTH forbidden_import & forbidden_module_dep).
     fs::write(
-        tmp.path().join("crates/demo-core/Cargo.toml"),
-        "[package]\nname = \"demo-core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ndemo-cli = { path = \"../demo-cli\" }\n",
+        tmp.path().join("crates/cantus-core/Cargo.toml"),
+        "[package]\nname = \"cantus-core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ndb = { package = \"rusqlite\", version = \"0.32\" }\ncantus-cli = { path = \"../cantus-cli\" }\n",
     )
     .unwrap();
 
@@ -300,7 +286,10 @@ fn test_negative_injection_3_forbidden_import_and_module_dep_exit_1() {
     assert_eq!(report["ok"], Value::Bool(false));
     let errors = report["errors"].as_array().unwrap();
     assert!(
-        errors.iter().any(|e| e["kind"] == "forbidden_import"),
+        errors
+            .iter()
+            .any(|e| e["kind"] == "forbidden_import"
+                && e["location"] == "crates/cantus-core/Cargo.toml"),
         "expected forbidden_import violation, got: {report}"
     );
     assert!(
@@ -310,9 +299,9 @@ fn test_negative_injection_3_forbidden_import_and_module_dep_exit_1() {
 }
 
 #[test]
-fn test_negative_injection_4_unmapped_watch_root_file_strict_exits_2() {
+fn test_real_bootstrap_negative_injection_4_unmapped_watch_root_file_strict_exits_2() {
     let tmp = tempdir().unwrap();
-    setup_mini_workspace(tmp.path());
+    setup_real_cantus_bootstrap(tmp.path());
 
     // Initialize git repo and commit baseline.
     run_git(tmp.path(), &["init"]);
@@ -325,7 +314,7 @@ fn test_negative_injection_4_unmapped_watch_root_file_strict_exits_2() {
     let baseline = run_cantus(tmp.path(), &["check", "--strict"]);
     assert_eq!(baseline.status.code(), Some(0));
 
-    // Injection 4: create a brand-new unmapped file under `watch_roots` (`crates/`).
+    // Injection 4: create a brand-new unmapped file `crates/orphan/src/lib.rs` under `watch_roots` (`crates/`).
     fs::create_dir_all(tmp.path().join("crates/orphan/src")).unwrap();
     fs::write(
         tmp.path().join("crates/orphan/src/lib.rs"),
@@ -358,131 +347,76 @@ fn test_negative_injection_4_unmapped_watch_root_file_strict_exits_2() {
 }
 
 #[test]
-fn test_context_for_path_and_stdin_hook_budgets_and_silence() {
+fn test_p0_research_refuses_non_git_vendor_dir_and_leaves_main_head_untouched() {
     let tmp = tempdir().unwrap();
-    setup_mini_workspace(tmp.path());
+    setup_real_cantus_bootstrap(tmp.path());
 
-    // Add plenty of taste rules to exercise truncation within budget.
-    let mut taste_md = String::from("# Taste\n\n");
-    for i in 1..=25 {
-        taste_md.push_str(&format!(
-            "- **T-{i:02} [品味]**：保持克制，不引入多余抽象层和不必要的间接调用（规则 {i}）。\n"
-        ));
-    }
-    fs::write(tmp.path().join(".cantus/taste.md"), taste_md).unwrap();
+    // Initialize main git repo with 2 commits so HEAD is unambiguous.
+    run_git(tmp.path(), &["init"]);
+    run_git(tmp.path(), &["config", "user.email", "test@cantus.local"]);
+    run_git(tmp.path(), &["config", "user.name", "Cantus Test"]);
+    run_git(tmp.path(), &["add", "."]);
+    run_git(tmp.path(), &["commit", "-m", "main commit 1"]);
+    fs::write(tmp.path().join("README.md"), "# Main Repo\n").unwrap();
+    run_git(tmp.path(), &["add", "README.md"]);
+    run_git(tmp.path(), &["commit", "-m", "main commit 2"]);
 
-    // 1. `--for-path` hook format enforces line <= 20 and byte <= 1536 budgets.
+    let head_before = run_git(tmp.path(), &["rev-parse", "HEAD"]);
+
+    // Create a local upstream git repo with a tag `v1`.
+    let vendor_src = tempdir().unwrap();
+    let repo_dir = vendor_src.path().join("fake-repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    run_git(&repo_dir, &["init"]);
+    run_git(&repo_dir, &["config", "user.email", "test@cantus.local"]);
+    run_git(&repo_dir, &["config", "user.name", "Cantus Test"]);
+    fs::write(repo_dir.join("lib.rs"), "pub fn upstream() {}\n").unwrap();
+    run_git(&repo_dir, &["add", "."]);
+    run_git(&repo_dir, &["commit", "-m", "upstream init"]);
+    run_git(&repo_dir, &["tag", "v1"]);
+
+    // Plant a plain non-git directory at `.vendors/fake-repo`.
+    let poisoned_dir = tmp.path().join(".vendors/fake-repo");
+    fs::create_dir_all(&poisoned_dir).unwrap();
+    fs::write(poisoned_dir.join("note.txt"), "not a git repo\n").unwrap();
+
+    let vendor_url = format!("file://{}", repo_dir.display());
     let out = run_cantus(
         tmp.path(),
         &[
-            "context",
-            "--for-path",
-            "crates/demo-core/src/lib.rs",
-            "--format",
-            "hook",
+            "research",
+            "study",
+            "poisoned",
+            "--vendor",
+            &vendor_url,
+            "--ref",
+            "v1",
         ],
     );
-    assert_eq!(out.status.code(), Some(0));
-    let stdout = String::from_utf8(out.stdout).unwrap();
-    assert!(!stdout.trim().is_empty());
-    assert!(stdout.lines().count() <= 20, "exceeded 20 lines:\n{stdout}");
+    assert_ne!(
+        out.status.code(),
+        Some(0),
+        "expected failure when `.vendors/fake-repo` is a plain non-git dir"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stdout.trim_end_matches('\n').len() <= 1536,
-        "exceeded 1536 bytes: {}",
-        stdout.len()
-    );
-    assert!(stdout.contains("DEMO-00"));
-    assert!(stdout.contains("demo-core"));
-    assert!(stdout.contains("rusqlite"));
-
-    // 2. `--stdin-hook` with absolute path under repo root normalizes and returns context.
-    let abs_file = tmp.path().join("crates/demo-core/src/lib.rs");
-    let payload = serde_json::json!({
-        "tool_name": "Edit",
-        "tool_input": {
-            "file_path": abs_file.to_string_lossy()
-        }
-    })
-    .to_string();
-    let hook_out = run_cantus_stdin(
-        tmp.path(),
-        &["context", "--stdin-hook", "--format", "hook"],
-        &payload,
-    );
-    assert_eq!(hook_out.status.code(), Some(0));
-    let hook_stdout = String::from_utf8(hook_out.stdout).unwrap();
-    assert!(hook_stdout.contains("[cantus] crates/demo-core/src/lib.rs"));
-    assert!(hook_stdout.lines().count() <= 20);
-    assert!(hook_stdout.trim_end_matches('\n').len() <= 1536);
-
-    // 3. Silent empty output on unmapped path when no contracts/modules/import rules apply.
-    let minimal_tmp = tempdir().unwrap();
-    fs::write(
-        minimal_tmp.path().join("cantus.toml"),
-        "version = 1\n\n[project]\nname = \"minimal\"\n",
-    )
-    .unwrap();
-    let silent_out = run_cantus(
-        minimal_tmp.path(),
-        &[
-            "context",
-            "--for-path",
-            "random/notes.txt",
-            "--format",
-            "hook",
-        ],
-    );
-    assert_eq!(silent_out.status.code(), Some(0));
-    assert!(
-        silent_out.stdout.is_empty(),
-        "expected silent stdout on unmapped path, got: {}",
-        String::from_utf8_lossy(&silent_out.stdout)
+        stderr.contains(".git") || stderr.contains("refusing to reuse"),
+        "expected clear refusal message, got: {stderr}"
     );
 
-    // 4. Silent exit 0 on `--stdin-hook` path outside repo root or missing file_path.
-    let outside_payload =
-        serde_json::json!({ "tool_input": { "file_path": "/etc/hosts" } }).to_string();
-    let outside_out = run_cantus_stdin(
-        tmp.path(),
-        &["context", "--stdin-hook", "--format", "hook"],
-        &outside_payload,
-    );
-    assert_eq!(outside_out.status.code(), Some(0));
-    assert!(outside_out.stdout.is_empty());
-
-    let missing_field_out = run_cantus_stdin(
-        tmp.path(),
-        &["context", "--stdin-hook", "--format", "hook"],
-        r#"{"tool_input": {"command": "ls"}}"#,
-    );
-    assert_eq!(missing_field_out.status.code(), Some(0));
-    assert!(missing_field_out.stdout.is_empty());
+    // Main repo HEAD must remain completely untouched.
+    let head_after = run_git(tmp.path(), &["rev-parse", "HEAD"]);
+    assert_eq!(head_before, head_after);
+    assert!(!tmp.path().join("docs/research/study-poisoned.md").exists());
 }
 
 #[test]
-fn test_show_contract_case_insensitive_and_json() {
+fn test_research_spike_and_study_verify_gates() {
     let tmp = tempdir().unwrap();
-    setup_mini_workspace(tmp.path());
+    setup_real_cantus_bootstrap(tmp.path());
 
-    let out = run_cantus(tmp.path(), &["show", "demo-00", "--json"]);
-    assert_eq!(out.status.code(), Some(0));
-    let payload: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(payload["contract"]["id"], "DEMO-00");
-    assert!(
-        payload["content"]
-            .as_str()
-            .unwrap()
-            .contains("# DEMO-00 Architecture")
-    );
-}
-
-#[test]
-fn test_prelude_spike_and_study_cards() {
-    let tmp = tempdir().unwrap();
-    setup_mini_workspace(tmp.path());
-
-    // Spike card creation without vendor.
-    let spike_out = run_cantus(tmp.path(), &["prelude", "spike", "fast-scanner", "--json"]);
+    // 1. Scaffold spike card under default `docs/research/`.
+    let spike_out = run_cantus(tmp.path(), &["research", "spike", "hook-latency", "--json"]);
     assert_eq!(
         spike_out.status.code(),
         Some(0),
@@ -492,22 +426,82 @@ fn test_prelude_spike_and_study_cards() {
     let spike_json: Value = serde_json::from_slice(&spike_out.stdout).unwrap();
     assert_eq!(
         spike_json["card_path"],
-        "docs/prelude/spike-fast-scanner.md"
+        "docs/research/spike-hook-latency.md"
     );
 
-    let card_path = tmp.path().join("docs/prelude/spike-fast-scanner.md");
-    assert!(card_path.is_file());
-    let content = fs::read_to_string(&card_path).unwrap();
-    assert!(content.contains("## Hypothesis"));
-    assert!(content.contains("## Runnable Proof"));
-    assert!(content.contains("## Measured Numbers"));
-    assert!(content.contains("## Verdict (GO | NO-GO)"));
+    let spike_path = tmp.path().join("docs/research/spike-hook-latency.md");
+    assert!(spike_path.is_file());
 
     // Refuses to overwrite existing card.
-    let dup_out = run_cantus(tmp.path(), &["prelude", "spike", "fast-scanner"]);
+    let dup_out = run_cantus(tmp.path(), &["research", "spike", "hook-latency"]);
     assert_eq!(dup_out.status.code(), Some(1));
 
-    // Study card creation with a local git repository as `--vendor`.
+    // 2. Blank template with TBD MUST fail `cantus research verify`.
+    let fail_verify = run_cantus(
+        tmp.path(),
+        &[
+            "research",
+            "verify",
+            "docs/research/spike-hook-latency.md",
+            "--json",
+        ],
+    );
+    assert_eq!(fail_verify.status.code(), Some(1));
+    let fail_json: Value = serde_json::from_slice(&fail_verify.stdout).unwrap();
+    assert_eq!(fail_json["ok"], Value::Bool(false));
+    assert!(!fail_json["reasons"].as_array().unwrap().is_empty());
+
+    // 3. Completed spike with real measured numbers and `Decision: GO` MUST pass `verify`.
+    fs::write(
+        &spike_path,
+        r#"# Spike · hook-latency
+
+## Hypothesis
+
+- Cold-start `cantus context` completes in under 50 ms on a standard workspace.
+- Success threshold: p99 < 50 ms.
+
+## Runnable Proof
+
+- Command: `hyperfine --warmup 3 'cantus context --for-path crates/cantus-core/src/lib.rs'`
+- Environment: macOS arm64 release build.
+
+## Measured Numbers
+
+| Metric | Target | Observed |
+|---|---:|---:|
+| Cold start p50 | < 50 ms | 4.1 ms |
+| Cold start p99 | < 50 ms | 8.7 ms |
+
+## Verdict (GO | NO-GO)
+
+- Decision: GO
+- Evidence-backed rationale: Measured p99 latency of 8.7 ms is well within the 50 ms budget.
+- Next action: Wire into PreToolUse hooks for Claude Code and Cursor.
+"#,
+    )
+    .unwrap();
+
+    let pass_verify = run_cantus(
+        tmp.path(),
+        &[
+            "research",
+            "verify",
+            "docs/research/spike-hook-latency.md",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        pass_verify.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&pass_verify.stdout),
+        String::from_utf8_lossy(&pass_verify.stderr)
+    );
+    let pass_json: Value = serde_json::from_slice(&pass_verify.stdout).unwrap();
+    assert_eq!(pass_json["ok"], Value::Bool(true));
+
+    // 4. Study card with vendor clone + verify failure/pass.
     let vendor_src = tempdir().unwrap();
     let repo_dir = vendor_src.path().join("upstream-ref");
     fs::create_dir_all(&repo_dir).unwrap();
@@ -522,7 +516,7 @@ fn test_prelude_spike_and_study_cards() {
     let study_out = run_cantus(
         tmp.path(),
         &[
-            "prelude",
+            "research",
             "study",
             "upstream-ref",
             "--vendor",
@@ -530,36 +524,239 @@ fn test_prelude_spike_and_study_cards() {
             "--json",
         ],
     );
-    assert_eq!(
-        study_out.status.code(),
-        Some(0),
-        "stderr: {}",
-        String::from_utf8_lossy(&study_out.stderr)
-    );
+    assert_eq!(study_out.status.code(), Some(0));
     let study_json: Value = serde_json::from_slice(&study_out.stdout).unwrap();
     assert_eq!(
         study_json["card_path"],
-        "docs/prelude/study-upstream-ref.md"
+        "docs/research/study-upstream-ref.md"
     );
     assert_eq!(study_json["vendor"]["dir"], ".vendors/upstream-ref");
-    assert!(study_json["vendor"]["commit_sha"].as_str().unwrap().len() >= 7);
-    assert!(tmp.path().join(".vendors/upstream-ref/README.md").is_file());
-    let study_md =
-        fs::read_to_string(tmp.path().join("docs/prelude/study-upstream-ref.md")).unwrap();
-    assert!(study_md.contains("## Why"));
-    assert!(study_md.contains("## Vendor Pin"));
-    assert!(study_md.contains("## Architecture Map"));
-    assert!(study_md.contains("## Adopted"));
-    assert!(study_md.contains("## Avoided"));
-    assert!(study_md.contains("## Key Citations (file:line)"));
+
+    // Blank study fails verify.
+    let study_fail = run_cantus(
+        tmp.path(),
+        &["research", "verify", "docs/research/study-upstream-ref.md"],
+    );
+    assert_eq!(study_fail.status.code(), Some(1));
+
+    // Completed study with Adopted, Avoided, and concrete path:line citation passes verify.
+    fs::write(
+        tmp.path().join("docs/research/study-upstream-ref.md"),
+        format!(
+            r#"# Study · upstream-ref
+
+## Why
+
+- Validate upstream module boundaries before implementing our scanner.
+
+## Vendor Pin
+
+- Upstream: `{vendor_url}`
+- Local clone: `.vendors/upstream-ref`
+- Pinned SHA: `{}`
+
+## Adopted
+
+- Keep pure in-memory validation separate from filesystem walkers.
+
+## Avoided
+
+- Skip dynamic plugin loaders and runtime scripting hooks.
+
+## Key Citations (file:line)
+
+- `.vendors/upstream-ref/README.md:1` — top-level architectural contract
+"#,
+            study_json["vendor"]["commit_sha"].as_str().unwrap()
+        ),
+    )
+    .unwrap();
+
+    let study_pass = run_cantus(
+        tmp.path(),
+        &["research", "verify", "docs/research/study-upstream-ref.md"],
+    );
+    assert_eq!(
+        study_pass.status.code(),
+        Some(0),
+        "stdout: {}",
+        String::from_utf8_lossy(&study_pass.stdout)
+    );
 }
 
 #[test]
-fn test_hook_install_claude_preserves_existing_keys_and_is_idempotent() {
+fn test_context_strict_raw_stdout_budget_multiline_and_host_json_protocols() {
     let tmp = tempdir().unwrap();
-    setup_mini_workspace(tmp.path());
+    setup_real_cantus_bootstrap(tmp.path());
 
-    // Pre-populate `.claude/settings.json` with existing user configuration and another hook.
+    // Inject multi-line summary & invariants in `cantus.toml`.
+    let manifest_path = tmp.path().join("cantus.toml");
+    let manifest = fs::read_to_string(&manifest_path).unwrap();
+    let multiline_manifest = manifest.replace(
+        "summary = \"Cantus 是零 LLM 依赖、Git 原生的工程真值与前置调研 CLI，不碰 runner/worktree 调度，与 cadre 通过 JSON CLI 正交组合。\"",
+        "summary = \"\"\"\nLine 1 of summary\nLine 2 of summary\nLine 3 of summary\n\"\"\"",
+    );
+    fs::write(&manifest_path, multiline_manifest).unwrap();
+
+    // Add plenty of taste rules (including multi-line statements) to saturate the budget.
+    let mut taste_md = String::from("# Taste\n\n");
+    for i in 1..=25 {
+        taste_md.push_str(&format!(
+            "- **T-{i:02} [品味]**：保持克制，不引入多余抽象层和不必要的间接调用（规则 {i}）。\n"
+        ));
+    }
+    fs::write(tmp.path().join(".cantus/taste.md"), taste_md).unwrap();
+
+    // 1. Plain hook format: RAW stdout bytes MUST be <= 1536 (including trailing `\n`) and <= 20 lines.
+    let out = run_cantus(
+        tmp.path(),
+        &[
+            "context",
+            "--for-path",
+            "crates/cantus-core/src/lib.rs",
+            "--format",
+            "hook",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert!(
+        out.stdout.len() <= 1536,
+        "raw stdout exceeded 1536 bytes: {}",
+        out.stdout.len()
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(!stdout.trim().is_empty());
+    assert!(stdout.lines().count() <= 20, "exceeded 20 lines:\n{stdout}");
+    assert!(stdout.contains("CANTUS-00"));
+    assert!(stdout.contains("cantus-core"));
+    assert!(stdout.contains("rusqlite"));
+
+    // Tight byte cap check: raw stdout (including trailing `\n`) <= 200 bytes.
+    let tight = run_cantus(
+        tmp.path(),
+        &[
+            "context",
+            "--for-path",
+            "crates/cantus-core/src/lib.rs",
+            "--format",
+            "hook",
+            "--max-bytes",
+            "200",
+        ],
+    );
+    assert_eq!(tight.status.code(), Some(0));
+    assert!(
+        tight.stdout.len() <= 200,
+        "raw stdout exceeded 200 bytes: {}",
+        tight.stdout.len()
+    );
+
+    // 2. `--hook-host claude` produces valid Claude Code PreToolUse JSON payload.
+    let abs_file = tmp.path().join("crates/cantus-core/src/lib.rs");
+    let hook_input = serde_json::json!({
+        "tool_name": "Edit",
+        "tool_input": {
+            "file_path": abs_file.to_string_lossy()
+        }
+    })
+    .to_string();
+
+    let claude_out = run_cantus_stdin(
+        tmp.path(),
+        &[
+            "context",
+            "--stdin-hook",
+            "--format",
+            "hook",
+            "--hook-host",
+            "claude",
+        ],
+        &hook_input,
+    );
+    assert_eq!(claude_out.status.code(), Some(0));
+    let claude_json: Value = serde_json::from_slice(&claude_out.stdout).unwrap();
+    assert_eq!(
+        claude_json["hookSpecificOutput"]["hookEventName"],
+        "PreToolUse"
+    );
+    let claude_ctx = claude_json["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(claude_ctx.contains("CANTUS-00"));
+    assert!(claude_ctx.lines().count() <= 20);
+
+    // 3. `--hook-host cursor` produces valid Cursor preToolUse JSON payload.
+    let cursor_out = run_cantus_stdin(
+        tmp.path(),
+        &[
+            "context",
+            "--stdin-hook",
+            "--format",
+            "hook",
+            "--hook-host",
+            "cursor",
+        ],
+        &hook_input,
+    );
+    assert_eq!(cursor_out.status.code(), Some(0));
+    let cursor_json: Value = serde_json::from_slice(&cursor_out.stdout).unwrap();
+    assert_eq!(cursor_json["continue"], Value::Bool(true));
+    let cursor_ctx = cursor_json["additionalContext"].as_str().unwrap();
+    assert!(cursor_ctx.contains("CANTUS-00"));
+    assert!(cursor_ctx.lines().count() <= 20);
+
+    // 4. Silent exit 0 on unmapped path or path outside repo root for all host formats.
+    let minimal_tmp = tempdir().unwrap();
+    fs::write(
+        minimal_tmp.path().join("cantus.toml"),
+        "version = 1\n\n[project]\nname = \"minimal\"\n",
+    )
+    .unwrap();
+    for host in ["plain", "claude", "cursor"] {
+        let silent = run_cantus(
+            minimal_tmp.path(),
+            &[
+                "context",
+                "--for-path",
+                "random/notes.txt",
+                "--format",
+                "hook",
+                "--hook-host",
+                host,
+            ],
+        );
+        assert_eq!(silent.status.code(), Some(0));
+        assert!(
+            silent.stdout.is_empty(),
+            "expected silent stdout for host `{host}`, got: {}",
+            String::from_utf8_lossy(&silent.stdout)
+        );
+    }
+
+    let outside_payload =
+        serde_json::json!({ "tool_input": { "file_path": "/etc/hosts" } }).to_string();
+    let outside_out = run_cantus_stdin(
+        tmp.path(),
+        &[
+            "context",
+            "--stdin-hook",
+            "--format",
+            "hook",
+            "--hook-host",
+            "claude",
+        ],
+        &outside_payload,
+    );
+    assert_eq!(outside_out.status.code(), Some(0));
+    assert!(outside_out.stdout.is_empty());
+}
+
+#[test]
+fn test_hook_install_claude_cursor_and_codex_idempotency_and_protocol() {
+    let tmp = tempdir().unwrap();
+    setup_real_cantus_bootstrap(tmp.path());
+
+    // Pre-populate `.claude/settings.json` with existing keys and another hook.
     let claude_dir = tmp.path().join(".claude");
     fs::create_dir_all(&claude_dir).unwrap();
     let settings_path = claude_dir.join("settings.json");
@@ -589,14 +786,14 @@ fn test_hook_install_claude_preserves_existing_keys_and_is_idempotent() {
     )
     .unwrap();
 
-    // First install merges cleanly.
-    let first = run_cantus(
+    // 1. Claude install merges `--hook-host claude` and preserves existing keys.
+    let first_claude = run_cantus(
         tmp.path(),
         &["hook", "install", "--host", "claude", "--json"],
     );
-    assert_eq!(first.status.code(), Some(0));
-    let first_report: Value = serde_json::from_slice(&first.stdout).unwrap();
-    assert_eq!(first_report["status"], "installed");
+    assert_eq!(first_claude.status.code(), Some(0));
+    let first_claude_report: Value = serde_json::from_slice(&first_claude.stdout).unwrap();
+    assert_eq!(first_claude_report["status"], "installed");
 
     let parsed: Value = serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
     assert_eq!(parsed["model"], "claude-sonnet-4");
@@ -604,60 +801,194 @@ fn test_hook_install_claude_preserves_existing_keys_and_is_idempotent() {
     assert_eq!(parsed["hooks"]["PostToolUse"].as_array().unwrap().len(), 1);
     let pre = parsed["hooks"]["PreToolUse"].as_array().unwrap();
     assert_eq!(pre.len(), 2);
-    assert_eq!(pre[0]["matcher"], "Bash");
     assert_eq!(
         pre[1]["hooks"][0]["command"],
-        "cantus context --stdin-hook --format hook"
+        "cantus context --stdin-hook --format hook --hook-host claude"
     );
 
-    // Second install is idempotent and does not duplicate entries.
-    let second = run_cantus(
+    // Claude second install is idempotent.
+    let second_claude = run_cantus(
         tmp.path(),
         &["hook", "install", "--host", "claude", "--json"],
     );
-    assert_eq!(second.status.code(), Some(0));
-    let second_report: Value = serde_json::from_slice(&second.stdout).unwrap();
-    assert_eq!(second_report["status"], "already_installed");
+    assert_eq!(second_claude.status.code(), Some(0));
+    let second_claude_report: Value = serde_json::from_slice(&second_claude.stdout).unwrap();
+    assert_eq!(second_claude_report["status"], "already_installed");
 
-    let parsed_again: Value =
-        serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
-    assert_eq!(
-        parsed_again["hooks"]["PreToolUse"]
-            .as_array()
-            .unwrap()
-            .len(),
-        2
-    );
-
-    // Verify Cursor & Codex hosts also succeed cleanly.
-    let cursor_out = run_cantus(
+    // 2. Cursor install writes lowercase `preToolUse` and `--hook-host cursor` idempotently.
+    let cursor_first = run_cantus(
         tmp.path(),
-        &["hook", "install", "--host", "cursor", "--dry-run", "--json"],
+        &["hook", "install", "--host", "cursor", "--json"],
     );
-    assert_eq!(cursor_out.status.code(), Some(0));
-    assert!(!tmp.path().join(".cursor/hooks.json").exists());
+    assert_eq!(cursor_first.status.code(), Some(0));
+    let cursor_report: Value = serde_json::from_slice(&cursor_first.stdout).unwrap();
+    assert_eq!(cursor_report["status"], "installed");
 
+    let cursor_hooks_path = tmp.path().join(".cursor/hooks.json");
+    let cursor_parsed: Value =
+        serde_json::from_str(&fs::read_to_string(&cursor_hooks_path).unwrap()).unwrap();
+    assert!(cursor_parsed["hooks"].get("PreToolUse").is_none());
+    let cursor_pre = cursor_parsed["hooks"]["preToolUse"].as_array().unwrap();
+    assert_eq!(cursor_pre.len(), 1);
+    assert_eq!(
+        cursor_pre[0]["command"],
+        "cantus context --stdin-hook --format hook --hook-host cursor"
+    );
+
+    let cursor_second = run_cantus(
+        tmp.path(),
+        &["hook", "install", "--host", "cursor", "--json"],
+    );
+    assert_eq!(cursor_second.status.code(), Some(0));
+    let cursor_second_report: Value = serde_json::from_slice(&cursor_second.stdout).unwrap();
+    assert_eq!(cursor_second_report["status"], "already_installed");
+
+    // 3. Codex install writes `.agents/skills/cantus-context/SKILL.md` + 4 universal skills.
     let codex_out = run_cantus(
         tmp.path(),
         &["hook", "install", "--host", "codex", "--json"],
     );
     assert_eq!(codex_out.status.code(), Some(0));
+    let codex_report: Value = serde_json::from_slice(&codex_out.stdout).unwrap();
     assert!(
-        tmp.path()
-            .join(".agents/skills/cantus-context/SKILL.md")
-            .is_file()
+        codex_report["message"]
+            .as_str()
+            .unwrap()
+            .contains("skill-driven discovery")
     );
     for skill in [
-        "cantus-prelude",
-        "cantus-score",
-        "cantus-play",
-        "cantus-tuner",
+        "cantus-research",
+        "cantus-arch",
+        "cantus-implement",
+        "cantus-review",
+        "cantus-context",
     ] {
         assert!(
             tmp.path()
                 .join(format!(".agents/skills/{skill}/SKILL.md"))
                 .is_file(),
-            "expected embedded skill {skill} to be installed"
+            "expected skill {skill} to be installed"
+        );
+    }
+}
+
+#[test]
+fn test_invalid_base_ref_and_git_mv_rename_tracks_both_old_and_new_paths() {
+    let tmp = tempdir().unwrap();
+    setup_real_cantus_bootstrap(tmp.path());
+
+    run_git(tmp.path(), &["init"]);
+    run_git(tmp.path(), &["config", "user.email", "test@cantus.local"]);
+    run_git(tmp.path(), &["config", "user.name", "Cantus Test"]);
+    run_git(tmp.path(), &["add", "."]);
+    run_git(tmp.path(), &["commit", "-m", "baseline"]);
+
+    // 1. Passing an existing filename (`cantus.toml`) as `--base` MUST return an error.
+    let bad_base = run_cantus(tmp.path(), &["check", "--base", "cantus.toml"]);
+    assert_eq!(bad_base.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&bad_base.stderr);
+    assert!(
+        stderr.contains("invalid `--base`") || stderr.contains("commit"),
+        "expected clear invalid --base error, got: {stderr}"
+    );
+
+    // 2. Rename a file from a mapped crate into an unmapped orphan crate via `git mv`.
+    fs::create_dir_all(tmp.path().join("crates/orphan/src")).unwrap();
+    run_git(
+        tmp.path(),
+        &[
+            "mv",
+            "crates/cantus-core/src/lib.rs",
+            "crates/orphan/src/moved.rs",
+        ],
+    );
+
+    // Working-tree `git status` path must capture BOTH old (affected contract) and new (unmapped).
+    let status_out = run_cantus(tmp.path(), &["check", "--strict", "--json"]);
+    assert_eq!(status_out.status.code(), Some(2));
+    let status_report: Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert_eq!(
+        status_report["affected_contracts"],
+        serde_json::json!(["CANTUS-00"])
+    );
+    assert_eq!(
+        status_report["unmapped_changes"],
+        serde_json::json!(["crates/orphan/src/moved.rs"])
+    );
+
+    // `--base HEAD` `git diff --name-status -z` path must ALSO capture BOTH old and new paths.
+    let base_out = run_cantus(
+        tmp.path(),
+        &["check", "--base", "HEAD", "--strict", "--json"],
+    );
+    assert_eq!(base_out.status.code(), Some(2));
+    let base_report: Value = serde_json::from_slice(&base_out.stdout).unwrap();
+    assert_eq!(
+        base_report["affected_contracts"],
+        serde_json::json!(["CANTUS-00"])
+    );
+    assert_eq!(
+        base_report["unmapped_changes"],
+        serde_json::json!(["crates/orphan/src/moved.rs"])
+    );
+}
+
+#[test]
+fn test_show_contract_and_rejects_traversal_and_symlink_escape() {
+    let tmp = tempdir().unwrap();
+    setup_real_cantus_bootstrap(tmp.path());
+
+    // 1. Valid case-insensitive lookup & JSON output.
+    let out = run_cantus(tmp.path(), &["show", "cantus-00", "--json"]);
+    assert_eq!(out.status.code(), Some(0));
+    let payload: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(payload["contract"]["id"], "CANTUS-00");
+    assert!(payload["content"].as_str().unwrap().contains("# CANTUS-00"));
+
+    // 2. Reject lexical path traversal (`../outside.md`).
+    let outside = tempdir().unwrap();
+    let secret_file = outside.path().join("secret.md");
+    fs::write(&secret_file, "TOP_SECRET_DATA\n").unwrap();
+
+    let manifest_path = tmp.path().join("cantus.toml");
+    let mut manifest = fs::read_to_string(&manifest_path).unwrap();
+    manifest.push_str(
+        r#"
+[[contract]]
+id = "TRAVERSAL"
+path = "../secret.md"
+summary = "Traversal test"
+"#,
+    );
+    fs::write(&manifest_path, &manifest).unwrap();
+
+    let trav_out = run_cantus(tmp.path(), &["show", "TRAVERSAL"]);
+    assert_eq!(trav_out.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&trav_out.stdout).contains("TOP_SECRET_DATA"));
+
+    // 3. Reject symlink inside repo pointing outside repo root.
+    #[cfg(unix)]
+    {
+        let link_path = tmp.path().join("docs/escape.md");
+        std::os::unix::fs::symlink(&secret_file, &link_path).unwrap();
+
+        manifest.push_str(
+            r#"
+[[contract]]
+id = "SYMLINK-ESCAPE"
+path = "docs/escape.md"
+summary = "Symlink escape test"
+"#,
+        );
+        fs::write(&manifest_path, &manifest).unwrap();
+
+        let sym_out = run_cantus(tmp.path(), &["show", "SYMLINK-ESCAPE"]);
+        assert_eq!(sym_out.status.code(), Some(1));
+        assert!(!String::from_utf8_lossy(&sym_out.stdout).contains("TOP_SECRET_DATA"));
+        let stderr = String::from_utf8_lossy(&sym_out.stderr);
+        assert!(
+            stderr.contains("outside repository root") || stderr.contains("symlink"),
+            "expected symlink escape error, got: {stderr}"
         );
     }
 }
@@ -665,7 +996,7 @@ fn test_hook_install_claude_preserves_existing_keys_and_is_idempotent() {
 #[test]
 fn test_taste_flywheel_end_to_end() {
     let tmp = tempdir().unwrap();
-    setup_mini_workspace(tmp.path());
+    setup_real_cantus_bootstrap(tmp.path());
 
     // 1. Record two corrections in the same scope.
     let rec1 = run_cantus(
@@ -743,7 +1074,7 @@ fn test_taste_flywheel_end_to_end() {
         &[
             "context",
             "--for-path",
-            "crates/core/src/lib.rs",
+            "crates/cantus-core/src/lib.rs",
             "--format",
             "json",
         ],

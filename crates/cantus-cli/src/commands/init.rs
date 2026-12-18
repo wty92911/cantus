@@ -83,6 +83,12 @@ pub fn run(root: &Path, args: &InitArgs) -> Result<ExitCode> {
         println!("created  docs/00-cantus.md");
     }
 
+    // 4. Install the 4 universal skills into `.agents/skills/` without overwriting existing files.
+    let installed_skills = crate::commands::hook::sync_embedded_skills(root, false)?;
+    for rel in &installed_skills {
+        println!("created  {rel}");
+    }
+
     println!("cantus initialized in {}", root.display());
     Ok(ExitCode::SUCCESS)
 }

@@ -1,4 +1,4 @@
-//! `cantus hook install` — idempotently wire `PreToolUse` hooks for Claude Code, Cursor, or Codex.
+//! `cantus hook install` — idempotently wire host hooks (Claude Code, Cursor) or Codex skills.
 
 use std::fs;
 use std::path::Path;
@@ -9,26 +9,29 @@ use clap::{Args, Subcommand, ValueEnum};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-/// Hook invocation command wired into host configurations.
-const HOOK_COMMAND: &str = "cantus context --stdin-hook --format hook";
+/// Hook invocation command wired into Claude Code `.claude/settings.json`.
+const CLAUDE_HOOK_COMMAND: &str = "cantus context --stdin-hook --format hook --hook-host claude";
+
+/// Hook invocation command wired into Cursor `.cursor/hooks.json`.
+const CURSOR_HOOK_COMMAND: &str = "cantus context --stdin-hook --format hook --hook-host cursor";
 
 /// Embedded universal Cantus skills synced into `.agents/skills/`.
 const EMBEDDED_SKILLS: &[(&str, &str)] = &[
     (
-        "cantus-prelude",
-        include_str!("../../../../skills/cantus-prelude/SKILL.md"),
+        "cantus-research",
+        include_str!("../../../../skills/cantus-research/SKILL.md"),
     ),
     (
-        "cantus-score",
-        include_str!("../../../../skills/cantus-score/SKILL.md"),
+        "cantus-arch",
+        include_str!("../../../../skills/cantus-arch/SKILL.md"),
     ),
     (
-        "cantus-play",
-        include_str!("../../../../skills/cantus-play/SKILL.md"),
+        "cantus-implement",
+        include_str!("../../../../skills/cantus-implement/SKILL.md"),
     ),
     (
-        "cantus-tuner",
-        include_str!("../../../../skills/cantus-tuner/SKILL.md"),
+        "cantus-review",
+        include_str!("../../../../skills/cantus-review/SKILL.md"),
     ),
 ];
 
@@ -39,7 +42,7 @@ pub enum HookHost {
     Claude,
     /// Cursor IDE / CLI (`.cursor/hooks.json`).
     Cursor,
-    /// OpenAI Codex (`.agents/skills` wiring).
+    /// OpenAI Codex (`.agents/skills/` skill-driven discovery).
     Codex,
 }
 
@@ -64,7 +67,7 @@ pub struct HookArgs {
 /// Subcommands under `cantus hook`.
 #[derive(Debug, Subcommand)]
 pub enum HookCommand {
-    /// Install a `PreToolUse` hook (or Codex skills wiring) idempotently without clobbering existing settings.
+    /// Install host hook wiring (Claude Code / Cursor) or Codex skills idempotently without clobbering existing settings.
     Install(HookInstallArgs),
 }
 
@@ -131,7 +134,9 @@ fn run_install(root: &Path, args: &HookInstallArgs) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn sync_embedded_skills(root: &Path, dry_run: bool) -> Result<Vec<String>> {
+/// Idempotently sync the 4 universal Cantus skills into `.agents/skills/` without overwriting
+/// any existing skill files. Returns the list of newly installed (or would-be-installed) paths.
+pub fn sync_embedded_skills(root: &Path, dry_run: bool) -> Result<Vec<String>> {
     let mut installed = Vec::new();
     for &(name, content) in EMBEDDED_SKILLS {
         let rel = format!(".agents/skills/{name}/SKILL.md");
@@ -178,7 +183,7 @@ fn install_claude(root: &Path, dry_run: bool) -> Result<HookInstallReport> {
         "hooks": [
             {
                 "type": "command",
-                "command": HOOK_COMMAND
+                "command": CLAUDE_HOOK_COMMAND
             }
         ]
     }));
@@ -201,7 +206,7 @@ fn install_claude(root: &Path, dry_run: bool) -> Result<HookInstallReport> {
         dry_run,
         skills_installed: Vec::new(),
         message: format!(
-            "Merged Cantus PreToolUse hook (`{HOOK_COMMAND}`) into `{rel_path}` while preserving all existing keys."
+            "Merged Cantus PreToolUse hook (`{CLAUDE_HOOK_COMMAND}`) into `{rel_path}` while preserving all existing keys."
         ),
         preview: dry_run.then_some(serialized),
     })
@@ -221,7 +226,7 @@ fn install_cursor(root: &Path, dry_run: bool) -> Result<HookInstallReport> {
     }
 
     let hooks_obj = ensure_child_object(root_obj, "hooks", rel_path)?;
-    let pre_tool_use = ensure_child_array(hooks_obj, "PreToolUse", rel_path)?;
+    let pre_tool_use = ensure_child_array(hooks_obj, "preToolUse", rel_path)?;
 
     if has_cantus_hook_entry(pre_tool_use) {
         return Ok(HookInstallReport {
@@ -231,7 +236,7 @@ fn install_cursor(root: &Path, dry_run: bool) -> Result<HookInstallReport> {
             dry_run,
             skills_installed: Vec::new(),
             message: format!(
-                "Cantus PreToolUse hook is already present in `{rel_path}`; no changes made."
+                "Cantus preToolUse hook is already present in `{rel_path}`; no changes made."
             ),
             preview: None,
         });
@@ -239,7 +244,7 @@ fn install_cursor(root: &Path, dry_run: bool) -> Result<HookInstallReport> {
 
     pre_tool_use.push(json!({
         "matcher": "Edit|Write",
-        "command": HOOK_COMMAND
+        "command": CURSOR_HOOK_COMMAND
     }));
 
     let mut serialized = serde_json::to_string_pretty(&doc)?;
@@ -260,7 +265,7 @@ fn install_cursor(root: &Path, dry_run: bool) -> Result<HookInstallReport> {
         dry_run,
         skills_installed: Vec::new(),
         message: format!(
-            "Merged Cantus PreToolUse hook (`{HOOK_COMMAND}`) into `{rel_path}` while preserving all existing keys."
+            "Merged Cantus preToolUse hook (`{CURSOR_HOOK_COMMAND}`) into `{rel_path}` while preserving all existing keys."
         ),
         preview: dry_run.then_some(serialized),
     })
@@ -271,9 +276,10 @@ fn install_codex(root: &Path, dry_run: bool) -> Result<HookInstallReport> {
     let abs_path = root.join(rel_path);
 
     let skill_doc = render_codex_skill();
-    let notice = "Codex discovers repository skills under `.agents/skills/`. \
-         Before editing any file, run `cantus context --for-path <path> --format hook`; \
-         before finishing, run `cantus check --strict`.";
+    let notice = "Note: Codex uses skill-driven discovery under `.agents/skills/` rather than a PreToolUse hook. \
+         Installed `.agents/skills/cantus-{research,arch,implement,review,context}/SKILL.md`; \
+         before editing any file, run `cantus context --for-path <path> --format hook`, \
+         and before finishing, run `cantus check --strict`.";
 
     if abs_path.exists() {
         return Ok(HookInstallReport {
@@ -393,6 +399,8 @@ description: Load bounded Cantus architecture invariants before editing files an
 ---
 
 # Cantus Context & Check Wiring (Codex)
+
+Codex uses skill-driven discovery under `.agents/skills/` rather than a PreToolUse hook.
 
 1. Before modifying any file `<path>`, run:
    ```bash

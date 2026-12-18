@@ -13,7 +13,7 @@ use crate::workspace::load_manifest;
 /// Arguments for `cantus check`.
 #[derive(Debug, Args)]
 pub struct CheckArgs {
-    /// Git base ref or commit SHA used to compute `changed_files` via `git diff --name-only <SHA>`.
+    /// Git base ref or commit SHA used to compute `changed_files` via `git diff --name-status <SHA>`.
     #[arg(long, value_name = "SHA")]
     pub base: Option<String>,
 

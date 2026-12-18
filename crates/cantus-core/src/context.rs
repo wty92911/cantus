@@ -92,7 +92,6 @@ pub fn compile_context(
 ) -> ContextBundle {
     let norm = normalize_rel_path(target_path);
 
-    // Most specific module prefix wins.
     let module = manifest
         .module
         .iter()
@@ -104,7 +103,6 @@ pub fn compile_context(
             allow_deps: m.allow_deps.clone(),
         });
 
-    // Collect matching contracts and rank by specificity (exact match > deeper directory prefix).
     let mut scored_contracts: Vec<(usize, ContractHit)> = Vec::new();
     for contract in &manifest.contract {
         let mut best_match: Option<(usize, String)> = None;
@@ -139,7 +137,6 @@ pub fn compile_context(
     scored_contracts.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
     let contracts: Vec<ContractHit> = scored_contracts.into_iter().map(|(_, hit)| hit).collect();
 
-    // Import rules where target_path is NOT in allowed_paths.
     let forbidden_imports: Vec<ImportRuleHint> = manifest
         .import_rule
         .iter()
@@ -165,14 +162,20 @@ pub fn compile_context(
     }
 }
 
-/// Format a [`ContextBundle`] for PreToolUse Hook injection under strict line & byte budgets.
+/// Format a [`ContextBundle`] for Hook injection under strict line & UTF-8 byte budgets.
+///
+/// Multi-line fields from `cantus.toml` or `taste.md` are flattened into single logical lines
+/// before budget enforcement so actual output lines NEVER exceed `budget.max_lines`.
 pub fn format_hook_output(bundle: &ContextBundle, budget: &ContextBudget) -> String {
     if bundle.is_empty() || budget.max_lines == 0 || budget.max_bytes == 0 {
         return String::new();
     }
 
     let mut lines: Vec<String> = Vec::new();
-    lines.push(format!("[cantus] {}", bundle.target_path));
+    lines.push(format!(
+        "[cantus] {}",
+        flatten_single_line(&bundle.target_path)
+    ));
 
     if let Some(m) = &bundle.module {
         let deps = if m.allow_deps.is_empty() {
@@ -182,7 +185,9 @@ pub fn format_hook_output(bundle: &ContextBundle, budget: &ContextBudget) -> Str
         };
         lines.push(format!(
             "module: {} ({}) | allow_deps: {}",
-            m.name, m.role, deps
+            flatten_single_line(&m.name),
+            flatten_single_line(&m.role),
+            flatten_single_line(&deps)
         ));
     }
 
@@ -192,7 +197,10 @@ pub fn format_hook_output(bundle: &ContextBundle, budget: &ContextBudget) -> Str
             .iter()
             .flat_map(|r| r.forbidden_symbols.iter().cloned())
             .collect();
-        lines.push(format!("forbid_imports: {}", forbidden.join(", ")));
+        lines.push(format!(
+            "forbid_imports: {}",
+            flatten_single_line(&forbidden.join(", "))
+        ));
     }
 
     let mut first_contract_id: Option<&str> = None;
@@ -202,10 +210,12 @@ pub fn format_hook_output(bundle: &ContextBundle, budget: &ContextBudget) -> Str
         }
         lines.push(format!(
             "contract {} ({}): {}",
-            contract.id, contract.path, contract.summary
+            flatten_single_line(&contract.id),
+            flatten_single_line(&contract.path),
+            flatten_single_line(&contract.summary)
         ));
         for inv in &contract.invariants {
-            lines.push(format!("  ! {inv}"));
+            lines.push(format!("  ! {}", flatten_single_line(inv)));
         }
     }
 
@@ -214,7 +224,9 @@ pub fn format_hook_output(bundle: &ContextBundle, budget: &ContextBudget) -> Str
         for rule in &bundle.taste_rules {
             lines.push(format!(
                 "  - {} [{}]: {}",
-                rule.id, rule.category, rule.statement
+                flatten_single_line(&rule.id),
+                flatten_single_line(&rule.category),
+                flatten_single_line(&rule.statement)
             ));
         }
     }
@@ -226,6 +238,15 @@ pub fn format_hook_output(bundle: &ContextBundle, budget: &ContextBudget) -> Str
     enforce_budget(&lines, budget, &footer)
 }
 
+fn flatten_single_line(input: &str) -> String {
+    input
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn enforce_budget(lines: &[String], budget: &ContextBudget, footer: &str) -> String {
     let mut rendered: Vec<String> = Vec::new();
     let mut bytes_used = 0usize;
@@ -233,8 +254,13 @@ fn enforce_budget(lines: &[String], budget: &ContextBudget, footer: &str) -> Str
 
     for (idx, line) in lines.iter().enumerate() {
         let remaining = lines.len() - idx;
-        let footer_bytes = footer.len() + 1;
-        let line_bytes = line.len() + 1;
+        let sep = usize::from(!rendered.is_empty());
+        let line_bytes = sep + line.len();
+        let footer_bytes = if rendered.is_empty() {
+            footer.len()
+        } else {
+            1 + footer.len()
+        };
 
         let needs_reserve = remaining > 1;
         let max_lines_here = if needs_reserve {
@@ -256,16 +282,16 @@ fn enforce_budget(lines: &[String], budget: &ContextBudget, footer: &str) -> Str
         bytes_used += line_bytes;
     }
 
-    if truncated
-        && rendered.len() < budget.max_lines
-        && bytes_used + footer.len() <= budget.max_bytes
-    {
-        rendered.push(footer.to_string());
+    if truncated {
+        let sep = usize::from(!rendered.is_empty());
+        if rendered.len() < budget.max_lines && bytes_used + sep + footer.len() <= budget.max_bytes
+        {
+            rendered.push(footer.to_string());
+        }
     }
 
     let mut result = rendered.join("\n");
     if result.len() > budget.max_bytes {
-        // Safely truncate on UTF-8 char boundary.
         let mut end = budget.max_bytes;
         while end > 0 && !result.is_char_boundary(end) {
             end -= 1;
@@ -282,7 +308,7 @@ mod tests {
     use crate::CantusManifest;
 
     #[test]
-    fn test_should_enforce_hook_line_and_byte_budget() {
+    fn test_should_enforce_hook_line_and_byte_budget_even_with_multiline_fields() {
         let toml = r#"
 version = 1
 
@@ -298,9 +324,14 @@ id = "CANTUS-00"
 path = "docs/00.md"
 owns = ["m0"]
 paths = ["crates/"]
-summary = "Keep kernel deterministic."
+summary = """
+Line 1 of summary
+Line 2 of summary
+Line 3 of summary
+"""
 invariants = [
-  "Inv 1", "Inv 2", "Inv 3", "Inv 4", "Inv 5", "Inv 6", "Inv 7", "Inv 8"
+  "Inv 1\nSubline A\nSubline B",
+  "Inv 2", "Inv 3", "Inv 4", "Inv 5", "Inv 6", "Inv 7", "Inv 8"
 ]
 
 [[module]]
@@ -315,15 +346,12 @@ symbols = ["rusqlite"]
 allowed_paths = ["crates/cantus-taste/"]
 reason = "pure core"
 "#;
-        let manifest = match CantusManifest::from_toml_str(toml) {
-            Ok(m) => m,
-            Err(e) => panic!("parse failed: {e}"),
-        };
+        let manifest = CantusManifest::from_toml_str(toml).unwrap();
         let tastes: Vec<TasteRule> = (1..=15)
             .map(|i| TasteRule {
                 id: format!("T-{i:02}"),
                 category: "品味".to_string(),
-                statement: "保持克制，不要写多余抽象层。".to_string(),
+                statement: "保持克制，\n不要写多余抽象层。".to_string(),
             })
             .collect();
 
@@ -347,10 +375,7 @@ version = 1
 [project]
 name = "demo"
 "#;
-        let manifest = match CantusManifest::from_toml_str(toml) {
-            Ok(m) => m,
-            Err(e) => panic!("parse failed: {e}"),
-        };
+        let manifest = CantusManifest::from_toml_str(toml).unwrap();
         let bundle = compile_context(&manifest, &[], "random/notes.txt");
         assert!(format_hook_output(&bundle, &ContextBudget::default()).is_empty());
     }

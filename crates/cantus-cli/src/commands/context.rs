@@ -15,10 +15,21 @@ use crate::workspace::{
 /// Output format for `cantus context`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ContextFormat {
-    /// Bounded compact plain-text hook output.
+    /// Bounded compact hook output (plain text or host-specific JSON wrapper).
     Hook,
     /// Structured JSON bundle.
     Json,
+}
+
+/// Host hook protocol used when `--format hook` is selected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum HookHostFormat {
+    /// Raw compact plain text (raw stdout guaranteed `<= max_bytes` and `<= max_lines`).
+    Plain,
+    /// Claude Code `PreToolUse` JSON wrapper (`hookSpecificOutput.additionalContext`).
+    Claude,
+    /// Cursor `preToolUse` JSON wrapper (`continue: true`, `additionalContext`).
+    Cursor,
 }
 
 /// Arguments for `cantus context`.
@@ -35,6 +46,10 @@ pub struct ContextArgs {
     /// Output format (`hook` or `json`).
     #[arg(long, value_enum, default_value_t = ContextFormat::Hook)]
     pub format: ContextFormat,
+
+    /// Host hook protocol (`plain`, `claude`, or `cursor`) when `--format hook` is used.
+    #[arg(long, value_enum, default_value_t = HookHostFormat::Plain)]
+    pub hook_host: HookHostFormat,
 
     /// Maximum rendered lines in `hook` format.
     #[arg(long, default_value_t = 20)]
@@ -76,7 +91,7 @@ pub fn run(explicit_root: Option<&Path>, args: &ContextArgs) -> Result<ExitCode>
     };
 
     let Some(rel_path) = to_repo_relative(&root, &target) else {
-        // Target lies outside repository root: stay silent and exit 0.
+        // Target lies outside repository root (or escapes via symlink): stay silent and exit 0.
         return Ok(ExitCode::SUCCESS);
     };
 
@@ -85,16 +100,50 @@ pub fn run(explicit_root: Option<&Path>, args: &ContextArgs) -> Result<ExitCode>
     let bundle = compile_context(&manifest, &taste_rules, &rel_path);
 
     match args.format {
-        ContextFormat::Hook => {
-            let budget = ContextBudget {
-                max_lines: args.max_lines,
-                max_bytes: args.max_bytes,
-            };
-            let output = format_hook_output(&bundle, &budget);
-            if !output.is_empty() {
-                println!("{output}");
+        ContextFormat::Hook => match args.hook_host {
+            HookHostFormat::Plain => {
+                // Reserve 1 byte for the trailing `\n` emitted by `println!` so raw stdout
+                // is guaranteed `<= args.max_bytes` and `<= args.max_lines`.
+                let budget = ContextBudget {
+                    max_lines: args.max_lines,
+                    max_bytes: args.max_bytes.saturating_sub(1),
+                };
+                let output = format_hook_output(&bundle, &budget);
+                if !output.is_empty() {
+                    println!("{output}");
+                }
             }
-        }
+            HookHostFormat::Claude => {
+                let budget = ContextBudget {
+                    max_lines: args.max_lines,
+                    max_bytes: args.max_bytes,
+                };
+                let output = format_hook_output(&bundle, &budget);
+                if !output.is_empty() {
+                    let payload = serde_json::json!({
+                        "hookSpecificOutput": {
+                            "hookEventName": "PreToolUse",
+                            "additionalContext": output,
+                        }
+                    });
+                    println!("{}", serde_json::to_string(&payload)?);
+                }
+            }
+            HookHostFormat::Cursor => {
+                let budget = ContextBudget {
+                    max_lines: args.max_lines,
+                    max_bytes: args.max_bytes,
+                };
+                let output = format_hook_output(&bundle, &budget);
+                if !output.is_empty() {
+                    let payload = serde_json::json!({
+                        "continue": true,
+                        "additionalContext": output,
+                    });
+                    println!("{}", serde_json::to_string(&payload)?);
+                }
+            }
+        },
         ContextFormat::Json => {
             let rendered = serde_json::to_string_pretty(&bundle)?;
             println!("{rendered}");
@@ -122,6 +171,7 @@ pub fn extract_path_from_hook_json(input: &str) -> Option<String> {
         val.pointer("/tool_input/file_path"),
         val.pointer("/tool_input/path"),
         val.pointer("/tool_input/target_file"),
+        val.pointer("/tool_input/filePath"),
         val.get("file_path"),
         val.get("path"),
     ];

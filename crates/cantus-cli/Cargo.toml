@@ -6,7 +6,7 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 rust-version.workspace = true
-description = "Single-binary CLI for Cantus: engineering truth graph, prelude research, bounded hook context, and taste flywheel."
+description = "Single-binary CLI for Cantus: engineering truth manifest, research & spikes, bounded hook context, and taste ledger."
 
 [[bin]]
 name = "cantus"

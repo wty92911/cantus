@@ -1,76 +1,75 @@
-# CANTUS-00 · M0 定旋律（活契约草案 · 待 Lead 审图拍板）
+# CANTUS-00 · M0 工程契约
 
-> **本页只写读代码推不出的东西**：终态边界、模块拓扑、不可违背的不变量、对外 CLI / `cadre` 咬合契约，以及机器可跑的验收判据。
+> **本页只写读代码推不出的内容**：终态边界、模块拓扑、不可违背的不变量、对外 CLI 与 `cadre` 集成契约，以及机器可跑的验收判据。
 
 ---
 
 ## 1. M0 终态目标
 
-交付一个零运行时依赖的 Rust 单二进制 `cantus` 与一套宿主无关的通用 Skill / Hook 包（Claude Code / Codex / Cursor / T3 Code / `cadre`）：
+交付一个零运行时依赖的 Rust 单二进制 `cantus` 与 4 套宿主无关的通用 Agent 技能（Claude Code / Codex / Cursor / T3 Code / `cadre`）：
 
-1. **真值与拓扑门禁（`cantus check`）**：`< 100 ms` 静态校验 `cantus.toml`——路径存在性、主题唯一性、Rust workspace/源码依赖边合法性、符号 `import_rule` 隔离、以及基于 `git diff` 的变更影响面与 `unmapped_changes`；
-2. **零自律路径召回（`cantus context` + `PreToolUse` Hook）**：Agent 编辑任何文件前，由 Hook 自动调用 `cantus context --for-path <file> --format hook`，返回 ≤ 20 行精准约束（命中的契约摘要、不变量、所属模块允许依赖与相关品味条目），彻底杜绝全量文档污染上下文；
-3. **先验调研原语（`cantus prelude`）**：一键将上游参考仓库隔离挂载到 `.vendors/`（不污染主仓库提交），生成结构化的 `Study`（源码考古）或 `Spike`（强制带可运行验证与 `GO / NO-GO` 结论）卡片；
-4. **品味捕获与蒸馏底座（`cantus taste`）**：本地 SQLite 记录人类每一次驳回/纠偏四元组 `(scope, ai_proposal, human_decision, reason)`，提供待蒸馏素材导出与确认收编回 `.cantus/taste.md` 的闭环，供跨模型只读 Critic 消费，替代看不过来的 L2 汇报流。
+1. **静态真值与依赖门禁（`cantus check`）**：`< 100 ms` 校验 `cantus.toml`——路径存在性、主题唯一性、工作区模块依赖边与环检测、包与源码级 `import_rule` 隔离、以及基于 `git diff` 的影响面与 `unmapped_changes`（含 rename 源路径）；
+2. **编辑前自动约束注入（`cantus context` + `cantus hook install`）**：按宿主协议（Claude Code `PreToolUse` JSON / Cursor `preToolUse` JSON / 终端纯文本）在 `< 50 ms` 内返回 `<= 20 行 / <= 1,536 字节` 的精简约束，不靠 Agent 自律，也不塞入全量文档；
+3. **前置调研与 Spike 验证（`cantus research`）**：将参考仓库安全隔离挂载到 `.vendors/`（校验独立 Git 顶层与 origin，绝不误操作主仓库），生成 1 页 `Study` / `Spike` 卡片，并通过 `cantus research verify` 校验已完成卡片含实测数据与 `GO / NO-GO` 结论；
+4. **工程偏好账本与提炼（`cantus taste`）**：本地 SQLite（WAL + 跨进程写锁事务）记录人类纠偏四元组 `(scope, ai_proposal, human_decision, reason)`，支持按领域聚类导出（`distill`）并原子写入 `.cantus/taste.md`（`promote`），供实现与独立只读评审读取。
 
 ---
 
-## 2. 模块拓扑（Score · 3 Crate 极简骨架）
+## 2. 模块依赖拓扑（3 Crate 极简结构）
 
 ```text
                       ┌─────────────────────────────────────────┐
                       │           crates/cantus-cli             │
-                      │  • clap CLI + --json / --format hook    │
+                      │  • clap CLI + JSON / 宿主 Hook 适配     │
                       │  • git diff 影响面扫描 & unmapped 检测  │
-                      │  • prelude (.vendors 挂载与模板生成)     │
-                      │  • hook install (Claude/Cursor/Codex)   │
+                      │  • research (.vendors 隔离挂载与校验)   │
+                      │  • init / hook install (内嵌 4 套技能)  │
                       └──────────────┬───────────────┬──────────┘
                                      │               │
                       ┌──────────────▼─────┐   ┌─────▼─────────────────┐
                       │ crates/cantus-core │◀──│  crates/cantus-taste  │
                       │ (纯内存 · 零IO依赖) │   │  (唯一允许 rusqlite)  │
                       │ • cantus.toml 解析  │   │  • 纠偏四元组账本     │
-                      │ • 路径/主题唯一校验 │   │  • 聚类/待蒸馏导出    │
-                      │ • 拓扑边与符号门禁  │   │  • taste.md 原子收编  │
-                      │ • ≤20行上下文编译器 │   └───────────────────────┘
+                      │ • 路径/主题唯一校验 │   │  • 聚类与待提炼导出   │
+                      │ • 拓扑边与导入门禁  │   │  • taste.md 原子写入  │
+                      │ • 精简上下文编译器  │   └───────────────────────┘
                       └────────────────────┘
 ```
 
-**为什么只拆 3 个 crate**：
-- `cantus-core` 零数据库、零子进程，所有门禁算法与上下文编译可做毫秒级纯内存单测和负向注入测试；
-- `cantus-taste` 独占 `rusqlite`（由 `cantus.toml` 的 `sqlite-only-in-taste` 锁死）；
-- `cantus-cli` 负责全部外部边界（CLI、Git、文件系统、Hook 生成）。
+**只拆 3 个 crate 的理由**：
+- `cantus-core` 零数据库、零文件系统、零子进程，所有校验与上下文编译可做毫秒级纯内存单测；
+- `cantus-taste` 独占 `rusqlite`（由 `cantus.toml` 的 `sqlite-only-in-taste` 同时在 `Cargo.toml` 和源码层锁死）；
+- `cantus-cli` 负责全部外部边界（CLI、Git、文件系统、宿主 Hook 配置）。
 
 ---
 
-## 3. 不可违背的不变量（Cantus Firmus）
+## 3. 不可违背的不变量
 
-1. **内核零 LLM 依赖**：不内嵌模型调用、不花 token、不依赖外部在线服务；所有智能步骤（读源码写 Study、聚类提炼 Taste、跨模型 Critic 盲审）通过标准 JSON CLI + Skill 交给宿主 Agent。
-2. **Git 即历史，当前树只存现行真值**：只保留 4 个正交原语（`Prelude`、`Cantus`、`Score`、`Taste`），拒绝 10 类重型瀑布文档和决策流水账。
-3. **不越界做调度**：永不内置 runner、worktree 管理器、班次交接或 PR 机器人，与 `cadre` 严格保持正交。
-4. **精确路径，禁用脆弱 glob**：路径绑定必须精确命中文件或 `/` 结尾的目录前缀，且 `cantus check` 强校验路径物理存在，消灭幽灵绑定。
-5. **Hook 输出硬预算**：`cantus context --for-path <file> --format hook` 单次输出严格封顶（默认 ≤ 20 行 / ≤ 1.5 KB），超限时按路径特异度截断并给出 `cantus show <ID>` 按需深读指令。
+1. **内核零 LLM 与网络依赖**：不内嵌模型调用、不花 token、不依赖外部在线服务；所有智能推理步骤通过标准 JSON CLI + Skill 交给宿主 Agent。
+2. **Git 即历史，当前树只存现行真值**：只保留 4 个核心概念（Research、Contract、Module/Import Rules、Taste），拒绝多头文档与过程流水账。
+3. **不越界做调度**：永不内置 runner、worktree 调度器、班次交接或 PR 机器人，与 `cadre` 严格保持正交。
+4. **安全仓内路径，禁用 glob**：所有配置路径必须为干净的仓内相对路径，禁止 glob、绝对路径、`..` 与符号链接逃逸，且 `cantus check` 校验存在性。
+5. **Hook 输出硬预算**：`cantus context` 的紧凑输出严格保证最终 stdout `<= 20 行` 且 `<= 1,536 字节`（多行字段自动压平），超限时给出 `cantus show <ID>` 按需深读提示。
 
 ---
 
-## 4. 对外 CLI 与 `cadre` 咬合契约
+## 4. 对外 CLI 与 `cadre` 集成契约
 
 | 命令 | 定位 | 退出码 / 输出契约 | 与 `cadre` 的咬合点 |
 |---|---|---|---|
-| `cantus init` | 初始化 `cantus.toml`、`.cantus/taste.md` 与通用 Skills | 幂等，不覆盖已有真值 | 新建项目起步 |
-| `cantus check [--base <sha>] [--strict] [--json]` | 全量/增量真值校验 + 依赖拓扑门禁 + `unmapped_changes` | 通过 `0`；存在硬错误（断链/双 Owner/违规依赖）返回 `1`；`--strict` 下存在未映射核心变动返回 `2` | 直接挂入 `cadre` 的 `VER-9` 凭证命令 |
-| `cantus context --for-path <p> [--format hook\|json]` | 精确召回治理该路径的契约摘要、不变量、模块依赖白名单与品味规则 | `hook` 模式 ≤ 20 行极简文本；未命中静默输出空 | ① 接 `PreToolUse` Hook；② 喂给 `cadre-packet` 交接包 |
-| `cantus prelude study\|spike <slug> [--vendor <url>]` | 挂载 `.vendors/` 源码（pinned SHA）并落盘 1 页调研/Spike 卡片 | 卡片必须包含 `Adopted / Avoided` 或 `GO / NO-GO` 实测证据段 | `cadre` 探索型目标的标准产出物 |
-| `cantus taste record\|list\|distill\|promote` | 记录人工纠偏四元组、导出待提炼集群、一键将规则收编入 `taste.md` | SQLite 持久化 + `taste.md` 原子更新 | 接 `cadre` / `fishbone` 驳回与纠偏回调 |
-| `cantus hook install --host claude\|cursor\|codex` | 写入标准 `PreToolUse` Hook 配置与 `.agents/skills/cantus-*` | 自动探测已有配置，不破坏原设置 | 零侵入接入现有终端与 IDE 宿主 |
+| `cantus init [--name] [--force]` | 幂等初始化 `cantus.toml`、`.cantus/taste.md`、`docs/00-cantus.md` 与 4 套通用技能 | 幂等，不覆盖已有文件 | 新建项目起步 |
+| `cantus check [--base <ref>] [--strict] [--json]` | 全量/增量契约校验 + 依赖拓扑门禁 + `unmapped_changes` | 通过 `0`；存在硬错误 `1`；`--strict` 存在未映射变动 `2` | 直接挂入 `cadre` 的 `VER-9` 凭证命令 |
+| `cantus context [--for-path <p>] [--stdin-hook] [--format hook\|json] [--hook-host plain\|claude\|cursor]` | 精确召回治理该路径的契约摘要、不变量、依赖白名单与偏好规则 | `plain` ≤ 20 行 / ≤ 1536 字节；`claude`/`cursor` 输出宿主标准 JSON 注入字段；未命中静默 | ① 接编辑前 Hook；② 喂给 `cadre-packet` 交接包 |
+| `cantus show <ID> [--json]` | 查看完整契约文档 | 仓内安全路径读取，打印元数据与正文 | Agent 按需深读 |
+| `cantus research study\|spike <slug> [--vendor <url>] [--ref <ref>]` & `cantus research verify <file>` | 隔离挂载 `.vendors/` 生成 1 页调研卡片，并校验已完成卡片非空且有明确 `GO / NO-GO` 证据 | 校验通过 `0`，残留占位符或缺少实测结论返回非零 | `cadre` 探索型目标的标准产出物与门禁 |
+| `cantus taste record\|list\|distill\|promote` | 记录人工纠偏四元组、按领域聚类、原子写入 `.cantus/taste.md` | SQLite 写锁事务 + 原子落盘 | 接驳回与纠偏回调 |
+| `cantus hook install --host claude\|cursor\|codex [--dry-run]` | 幂等合并宿主 Hook 配置并同步 4 套通用技能到 `.agents/skills/` | 保留用户已有配置；Codex 明确以 `.agents/skills/` 方式接入 | 零侵入接入现有宿主 |
 
 ---
 
 ## 5. M0 机器可跑验收判据（Verifier）
 
-全部 4 项必须由自动化测试和真实命令给出绿色证据，缺一不可：
-
 1. **工程门禁全绿**：`cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace` 零警告通过，核心库 `#![forbid(unsafe_code)]`。
-2. **自举负向门禁 4/4 命中**：在隔离临时夹具上对 `cantus` 自身规则故意注入 4 类破坏——① 删除被绑定路径、② 制造双 Owner 主题、③ `cantus-core` 违规引用 `rusqlite` 或反向依赖 `cantus-cli`、④ 在 `crates/` 下新增未映射源码文件——`cantus check --strict` 必须 **4/4 精准报错并返回非零退出码**。
-3. **Hook 延迟与预算实测**：`cantus context --for-path crates/cantus-core/src/lib.rs --format hook` 单次冷启动耗时 **`< 50 ms`**，输出行数 **`<= 20 行`** 且精准包含 `CANTUS-00` 核心不变量与 `cantus-core` 零依赖约束。
-4. **端到端联调闭环**：在本机真实跑通 `cantus prelude spike`、`cantus taste record -> distill -> promote` 写入 `.cantus/taste.md`，以及与 `/Users/terrytywang/Projects/cadre` 的一次 CLI 组合校验演示（`cadre` 可直接消费 `cantus check --json` 与 `cantus context --json`）。
+2. **真实自举负向门禁 4/4 命中**：直接基于真实 `cantus.toml` 注入 4 类破坏——① 删除被绑定路径、② 制造双 Owner 主题、③ `cantus-core` 违规引用或 `Cargo.toml` 声明 `rusqlite`/反向依赖、④ 在 `crates/` 下新增未登记目录文件——`cantus check --strict` 必须 **4/4 精准报错并返回预期退出码（1 / 1 / 1 / 2）**。
+3. **Hook 延迟、宿主协议与预算实测**：`cantus context` 冷启动 `< 50 ms`，`plain` 原始 stdout `<= 20 行 / <= 1,536 字节`，`claude` / `cursor` 宿主模式输出合法 JSON 注入结构。
+4. **端到端闭环与真实 Spike 证据**：实测跑通 `taste record -> distill -> promote -> context`、并发 `promote` 不丢规则，且 `cantus research verify docs/research/spike-hook-latency.md` 校验通过。

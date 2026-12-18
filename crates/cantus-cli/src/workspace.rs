@@ -1,8 +1,9 @@
-//! Workspace root discovery, manifest loading, and path normalization.
+//! Workspace root discovery, manifest loading, and safe repo-contained path resolution.
 
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
+use cantus_core::validate::has_forbidden_path_syntax;
 use cantus_core::{CantusManifest, TasteRule, normalize_rel_path, parse_taste_md};
 
 /// Manifest file name at the root of a Cantus-managed repository.
@@ -102,9 +103,66 @@ pub fn load_manifest(root: &Path) -> Result<CantusManifest> {
         .with_context(|| format!("failed to parse `{}`", manifest_path.display()))
 }
 
+/// Safely resolve a repository-relative path inside `root`.
+///
+/// Rejects forbidden path syntax (absolute paths, `..`, globs, backslashes) and verifies
+/// via canonicalization (including non-existent tails) that no symlink escapes `root`.
+pub fn resolve_repo_path(root: &Path, raw_rel: &str) -> Result<PathBuf> {
+    if has_forbidden_path_syntax(raw_rel) {
+        return Err(anyhow!(
+            "path `{raw_rel}` uses forbidden absolute, glob, backslash, or traversal syntax"
+        ));
+    }
+
+    let norm = normalize_rel_path(raw_rel);
+    let trimmed = norm.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(anyhow!(
+            "path `{raw_rel}` must be a non-empty repository-relative path"
+        ));
+    }
+
+    let canon_root = std::fs::canonicalize(root).with_context(|| {
+        format!(
+            "failed to canonicalize repository root `{}`",
+            root.display()
+        )
+    })?;
+
+    let rel_clean = resolve_relative_components(Path::new(trimmed)).ok_or_else(|| {
+        anyhow!(
+            "path `{raw_rel}` escapes repository root `{}`",
+            canon_root.display()
+        )
+    })?;
+    if rel_clean.as_os_str().is_empty() {
+        return Err(anyhow!(
+            "path `{raw_rel}` must point inside repository root `{}`",
+            canon_root.display()
+        ));
+    }
+
+    let candidate = canon_root.join(&rel_clean);
+    let resolved = canonicalize_with_nonexistent_tail(&candidate).ok_or_else(|| {
+        anyhow!(
+            "path `{raw_rel}` could not be safely resolved inside repository root `{}`",
+            canon_root.display()
+        )
+    })?;
+
+    if !resolved.starts_with(&canon_root) {
+        return Err(anyhow!(
+            "path `{raw_rel}` resolves outside repository root `{}` (symlink escape rejected)",
+            canon_root.display()
+        ));
+    }
+
+    Ok(resolved)
+}
+
 /// Load taste rules from `manifest.project.taste_file` if it exists; returns empty vec if absent.
 pub fn load_taste_rules(root: &Path, manifest: &CantusManifest) -> Result<Vec<TasteRule>> {
-    let taste_path = root.join(&manifest.project.taste_file);
+    let taste_path = resolve_repo_path(root, &manifest.project.taste_file)?;
     if !taste_path.is_file() {
         return Ok(Vec::new());
     }
@@ -115,7 +173,8 @@ pub fn load_taste_rules(root: &Path, manifest: &CantusManifest) -> Result<Vec<Ta
 
 /// Convert an absolute or repo-relative path into a normalized repo-relative POSIX path.
 ///
-/// Returns `None` if the path is empty or lies outside `root`.
+/// Returns `None` if the path is empty, escapes `root` lexically, or resolves outside `root`
+/// through a symlink.
 pub fn to_repo_relative(root: &Path, input: &str) -> Option<String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -123,35 +182,27 @@ pub fn to_repo_relative(root: &Path, input: &str) -> Option<String> {
     }
 
     let trailing_slash = trimmed.ends_with('/') || trimmed.ends_with('\\');
+    let canon_root = canonicalize_with_nonexistent_tail(root)?;
     let raw_path = Path::new(trimmed);
 
-    let rel_path: PathBuf = if raw_path.is_absolute() {
-        strip_root_prefix(root, raw_path)?
+    let candidate: PathBuf = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
     } else {
-        resolve_relative_components(raw_path)?
+        let rel_lex = resolve_relative_components(raw_path)?;
+        canon_root.join(rel_lex)
     };
 
-    let mut norm = normalize_rel_path(&rel_path.to_string_lossy());
+    // Always verify canonical containment inside `canon_root` so symlinks inside the repo
+    // pointing to external targets (e.g. `/etc/passwd`) are rejected.
+    let resolved = canonicalize_with_nonexistent_tail(&candidate)?;
+    let rel = resolved.strip_prefix(&canon_root).ok()?;
+    let rel_clean = resolve_relative_components(rel)?;
+
+    let mut norm = normalize_rel_path(&rel_clean.to_string_lossy());
     if trailing_slash && !norm.is_empty() && !norm.ends_with('/') {
         norm.push('/');
     }
     if norm.is_empty() { None } else { Some(norm) }
-}
-
-fn strip_root_prefix(root: &Path, target: &Path) -> Option<PathBuf> {
-    if let Ok(rel) = target.strip_prefix(root) {
-        return resolve_relative_components(rel);
-    }
-
-    let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    if let Ok(rel) = target.strip_prefix(&canon_root) {
-        return resolve_relative_components(rel);
-    }
-
-    // Handle symlinks (e.g. /var -> /private/var on macOS) even when target file does not yet exist.
-    let resolved_target = canonicalize_with_nonexistent_tail(target)?;
-    let rel = resolved_target.strip_prefix(&canon_root).ok()?;
-    resolve_relative_components(rel)
 }
 
 fn canonicalize_with_nonexistent_tail(path: &Path) -> Option<PathBuf> {
@@ -162,6 +213,10 @@ fn canonicalize_with_nonexistent_tail(path: &Path) -> Option<PathBuf> {
     let mut tail_parts = Vec::new();
     let mut cur = path;
     while !cur.exists() {
+        // Fail closed on dangling symlinks rather than treating them as non-existent paths.
+        if std::fs::symlink_metadata(cur).is_ok() {
+            return None;
+        }
         let name = cur.file_name()?.to_os_string();
         tail_parts.push(name);
         cur = cur.parent()?;

@@ -1,12 +1,14 @@
 //! Repository scanner building an in-memory [`RepoSnapshot`] for `cantus check`.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, anyhow};
-use cantus_core::{CantusManifest, ModuleEdge, RepoSnapshot, SourceFile, normalize_rel_path};
+use cantus_core::{
+    CantusManifest, ModuleEdge, RepoSnapshot, SourceFile, normalize_rel_path, path_matches_pattern,
+};
 use serde::Deserialize;
 
 /// Maximum source file size scanned for symbol imports (512 KiB).
@@ -169,7 +171,7 @@ struct CargoMetadataDep {
 fn extract_rust_module_edges(root: &Path, manifest: &CantusManifest) -> Vec<ModuleEdge> {
     let root_cargo = root.join("Cargo.toml");
     if root_cargo.is_file()
-        && let Some(edges) = try_cargo_metadata_edges(root, &root_cargo)
+        && let Some(edges) = try_cargo_metadata_edges(root, &root_cargo, manifest)
     {
         return edges;
     }
@@ -177,7 +179,23 @@ fn extract_rust_module_edges(root: &Path, manifest: &CantusManifest) -> Vec<Modu
     extract_cargo_toml_fallback_edges(root, manifest)
 }
 
-fn try_cargo_metadata_edges(root: &Path, root_cargo: &Path) -> Option<Vec<ModuleEdge>> {
+/// Match a package's repo-relative `Cargo.toml` path against `manifest.module` directory prefixes
+/// (most-specific prefix wins), falling back to `pkg_name` if no module prefix matches.
+fn resolve_module_name(manifest: &CantusManifest, via_rel: &str, pkg_name: &str) -> String {
+    manifest
+        .module
+        .iter()
+        .filter(|m| path_matches_pattern(via_rel, &m.path))
+        .max_by_key(|m| m.path.len())
+        .map(|m| m.name.clone())
+        .unwrap_or_else(|| pkg_name.to_string())
+}
+
+fn try_cargo_metadata_edges(
+    root: &Path,
+    root_cargo: &Path,
+    manifest: &CantusManifest,
+) -> Option<Vec<ModuleEdge>> {
     let output = Command::new("cargo")
         .arg("metadata")
         .arg("--no-deps")
@@ -196,20 +214,40 @@ fn try_cargo_metadata_edges(root: &Path, root_cargo: &Path) -> Option<Vec<Module
     let meta: CargoMetadata = serde_json::from_slice(&output.stdout).ok()?;
     let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
 
-    let mut seen: HashSet<(String, String)> = HashSet::new();
-    let mut edges = Vec::new();
+    // First pass: collect workspace package names and map package names -> declared module names.
+    let mut workspace_members: HashSet<String> = HashSet::new();
+    let mut pkg_to_module: HashMap<String, String> = HashMap::new();
+    let mut resolved_pkgs: Vec<(String, String, Vec<CargoMetadataDep>)> = Vec::new();
 
     for pkg in meta.packages {
         let via = rel_manifest_display(root, &canon_root, Path::new(&pkg.manifest_path));
-        for dep in pkg.dependencies {
+        let from_module = resolve_module_name(manifest, &via, &pkg.name);
+        workspace_members.insert(pkg.name.clone());
+        pkg_to_module.insert(pkg.name.clone(), from_module.clone());
+        resolved_pkgs.push((from_module, via, pkg.dependencies));
+    }
+
+    // Second pass: emit edges with accurate `from_module`, resolved `to_module`, and
+    // `is_workspace_member` flag (preserving external deps like `rusqlite` with real `dep.name`).
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut edges = Vec::new();
+
+    for (from_module, via, dependencies) in resolved_pkgs {
+        for dep in dependencies {
             if dep.kind.as_deref() == Some("dev") {
                 continue;
             }
-            if seen.insert((pkg.name.clone(), dep.name.clone())) {
+            let is_workspace_member = workspace_members.contains(&dep.name);
+            let to_module = pkg_to_module
+                .get(&dep.name)
+                .cloned()
+                .unwrap_or_else(|| dep.name.clone());
+            if seen.insert((from_module.clone(), to_module.clone())) {
                 edges.push(ModuleEdge {
-                    from_module: pkg.name.clone(),
-                    to_module: dep.name,
+                    from_module: from_module.clone(),
+                    to_module,
                     via: via.clone(),
+                    is_workspace_member,
                 });
             }
         }
@@ -235,10 +273,33 @@ fn rel_manifest_display(root: &Path, canon_root: &Path, manifest_path: &Path) ->
 
 fn extract_cargo_toml_fallback_edges(root: &Path, manifest: &CantusManifest) -> Vec<ModuleEdge> {
     let mut candidate_manifests: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut workspace_dep_packages: HashMap<String, String> = HashMap::new();
 
     let root_cargo = root.join("Cargo.toml");
     if root_cargo.is_file() {
-        candidate_manifests.insert(root_cargo);
+        candidate_manifests.insert(root_cargo.clone());
+        if let Ok(raw_root) = fs::read_to_string(&root_cargo)
+            && let Ok(root_doc) = toml::from_str::<toml::Value>(&raw_root)
+            && let Some(ws) = root_doc.get("workspace")
+        {
+            if let Some(members) = ws.get("members").and_then(toml::Value::as_array) {
+                for member in members.iter().filter_map(toml::Value::as_str) {
+                    if !member.contains('*') {
+                        let cargo_path = root.join(member).join("Cargo.toml");
+                        if cargo_path.is_file() {
+                            candidate_manifests.insert(cargo_path);
+                        }
+                    }
+                }
+            }
+            if let Some(ws_deps) = ws.get("dependencies").and_then(toml::Value::as_table) {
+                for (dep_key, dep_val) in ws_deps {
+                    if let Some(real_pkg) = dep_val.get("package").and_then(toml::Value::as_str) {
+                        workspace_dep_packages.insert(dep_key.clone(), real_pkg.to_string());
+                    }
+                }
+            }
+        }
     }
 
     for module in &manifest.module {
@@ -263,8 +324,10 @@ fn extract_cargo_toml_fallback_edges(root: &Path, manifest: &CantusManifest) -> 
         }
     }
 
-    let mut seen: HashSet<(String, String)> = HashSet::new();
-    let mut edges = Vec::new();
+    // Pass 1: parse packages and build workspace member & module maps.
+    let mut workspace_members: HashSet<String> = HashSet::new();
+    let mut pkg_to_module: HashMap<String, String> = HashMap::new();
+    let mut parsed_packages: Vec<(String, String, toml::Value)> = Vec::new();
 
     for cargo_path in candidate_manifests {
         let Ok(raw) = fs::read_to_string(&cargo_path) else {
@@ -277,6 +340,7 @@ fn extract_cargo_toml_fallback_edges(root: &Path, manifest: &CantusManifest) -> 
             .get("package")
             .and_then(|p| p.get("name"))
             .and_then(toml::Value::as_str)
+            .map(ToString::to_string)
         else {
             continue;
         };
@@ -286,9 +350,29 @@ fn extract_cargo_toml_fallback_edges(root: &Path, manifest: &CantusManifest) -> 
             .map(|p| normalize_rel_path(&p.to_string_lossy()))
             .unwrap_or_else(|_| "Cargo.toml".to_string());
 
+        let from_module = resolve_module_name(manifest, &via, &pkg_name);
+        workspace_members.insert(pkg_name.clone());
+        pkg_to_module.insert(pkg_name, from_module.clone());
+        parsed_packages.push((from_module, via, doc));
+    }
+
+    // Pass 2: collect edges with accurate `is_workspace_member` and resolved package names.
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut edges = Vec::new();
+
+    for (from_module, via, doc) in parsed_packages {
         for section in ["dependencies", "build-dependencies"] {
             if let Some(table) = doc.get(section).and_then(toml::Value::as_table) {
-                collect_toml_dep_edges(pkg_name, &via, table, &mut seen, &mut edges);
+                collect_toml_dep_edges(
+                    &from_module,
+                    &via,
+                    table,
+                    &workspace_members,
+                    &pkg_to_module,
+                    &workspace_dep_packages,
+                    &mut seen,
+                    &mut edges,
+                );
             }
         }
 
@@ -296,7 +380,16 @@ fn extract_cargo_toml_fallback_edges(root: &Path, manifest: &CantusManifest) -> 
             for target_cfg in targets.values() {
                 for section in ["dependencies", "build-dependencies"] {
                     if let Some(table) = target_cfg.get(section).and_then(toml::Value::as_table) {
-                        collect_toml_dep_edges(pkg_name, &via, table, &mut seen, &mut edges);
+                        collect_toml_dep_edges(
+                            &from_module,
+                            &via,
+                            table,
+                            &workspace_members,
+                            &pkg_to_module,
+                            &workspace_dep_packages,
+                            &mut seen,
+                            &mut edges,
+                        );
                     }
                 }
             }
@@ -306,10 +399,14 @@ fn extract_cargo_toml_fallback_edges(root: &Path, manifest: &CantusManifest) -> 
     edges
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_toml_dep_edges(
     from_module: &str,
     via: &str,
     table: &toml::map::Map<String, toml::Value>,
+    workspace_members: &HashSet<String>,
+    pkg_to_module: &HashMap<String, String>,
+    workspace_dep_packages: &HashMap<String, String>,
     seen: &mut HashSet<(String, String)>,
     edges: &mut Vec<ModuleEdge>,
 ) {
@@ -317,12 +414,27 @@ fn collect_toml_dep_edges(
         let dep_name = dep_val
             .get("package")
             .and_then(toml::Value::as_str)
+            .or_else(|| {
+                if dep_val.get("workspace").and_then(toml::Value::as_bool) == Some(true) {
+                    workspace_dep_packages.get(dep_key).map(String::as_str)
+                } else {
+                    None
+                }
+            })
             .unwrap_or(dep_key.as_str());
-        if seen.insert((from_module.to_string(), dep_name.to_string())) {
+
+        let is_workspace_member = workspace_members.contains(dep_name);
+        let to_module = pkg_to_module
+            .get(dep_name)
+            .cloned()
+            .unwrap_or_else(|| dep_name.to_string());
+
+        if seen.insert((from_module.to_string(), to_module.clone())) {
             edges.push(ModuleEdge {
                 from_module: from_module.to_string(),
-                to_module: dep_name.to_string(),
+                to_module,
                 via: via.to_string(),
+                is_workspace_member,
             });
         }
     }
@@ -330,7 +442,8 @@ fn collect_toml_dep_edges(
 
 /// Collect changed file paths relative to `root` from git.
 ///
-/// Gracefully returns an empty list if `root` is not a git repository or `git` is unavailable.
+/// Returns an empty list if `root` is not inside a git work tree (when `base_sha` is `None`).
+/// Returns an error if `base_sha` is invalid or if `git` fails inside a detected git repository.
 fn collect_changed_files(root: &Path, base_sha: Option<&str>) -> Result<Vec<String>> {
     let Some(repo_subprefix) = git_repo_subprefix(root) else {
         if let Some(sha) = base_sha {
@@ -345,22 +458,61 @@ fn collect_changed_files(root: &Path, base_sha: Option<&str>) -> Result<Vec<Stri
     let mut changed: BTreeSet<String> = BTreeSet::new();
 
     if let Some(sha) = base_sha {
+        let trimmed = sha.trim();
+        if trimmed.is_empty() || trimmed.starts_with('-') {
+            return Err(anyhow!(
+                "invalid `--base` ref `{sha}`: must be a valid git commit ref or SHA"
+            ));
+        }
+
+        // First verify and resolve `sha` strictly to a commit OID so filenames/pathspecs
+        // (e.g. `cantus.toml`) or invalid refs are rejected with a clear error.
+        let commit_spec = format!("{trimmed}^{{commit}}");
+        let verify_out = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["rev-parse", "--verify", "--quiet", &commit_spec])
+            .output()
+            .context("failed to execute `git rev-parse --verify`")?;
+
+        if !verify_out.status.success() {
+            let stderr = String::from_utf8_lossy(&verify_out.stderr);
+            let detail = stderr.trim();
+            if detail.is_empty() {
+                return Err(anyhow!(
+                    "invalid `--base` ref `{sha}`: does not resolve to a git commit"
+                ));
+            }
+            return Err(anyhow!(
+                "invalid `--base` ref `{sha}`: does not resolve to a git commit ({detail})"
+            ));
+        }
+
+        let oid = String::from_utf8_lossy(&verify_out.stdout)
+            .trim()
+            .to_string();
+        if oid.is_empty() {
+            return Err(anyhow!(
+                "invalid `--base` ref `{sha}`: resolved to empty commit OID"
+            ));
+        }
+
         let diff_out = Command::new("git")
             .arg("-C")
             .arg(root)
-            .args(["diff", "--name-only", "-z", sha])
+            .args(["diff", "--name-status", "-z", &oid, "--"])
             .output()
             .context("failed to execute `git diff`")?;
 
         if !diff_out.status.success() {
             let stderr = String::from_utf8_lossy(&diff_out.stderr);
             return Err(anyhow!(
-                "`git diff --name-only {sha}` failed: {}",
+                "`git diff --name-status {oid} --` failed: {}",
                 stderr.trim()
             ));
         }
 
-        for raw in parse_nul_paths(&diff_out.stdout) {
+        for raw in parse_name_status_z(&diff_out.stdout) {
             if let Some(rel) = strip_git_subprefix(&raw, &repo_subprefix) {
                 changed.insert(rel);
             }
@@ -373,28 +525,36 @@ fn collect_changed_files(root: &Path, base_sha: Option<&str>) -> Result<Vec<Stri
             .output()
             .context("failed to execute `git ls-files`")?;
 
-        if untracked_out.status.success() {
-            // `git ls-files` returns paths relative to `-C <root>`.
-            for raw in parse_nul_paths(&untracked_out.stdout) {
-                let norm = normalize_rel_path(&raw);
-                if !norm.is_empty() {
-                    changed.insert(norm);
-                }
+        if !untracked_out.status.success() {
+            let stderr = String::from_utf8_lossy(&untracked_out.stderr);
+            return Err(anyhow!(
+                "`git ls-files --others --exclude-standard -z` failed: {}",
+                stderr.trim()
+            ));
+        }
+
+        // `git ls-files` returns paths relative to `-C <root>`.
+        for raw in parse_nul_paths(&untracked_out.stdout) {
+            let norm = normalize_rel_path(&raw);
+            if !norm.is_empty() {
+                changed.insert(norm);
             }
         }
     } else {
-        let status_out = match Command::new("git")
+        let status_out = Command::new("git")
             .arg("-C")
             .arg(root)
             .args(["status", "--porcelain=v1", "-uall", "-z"])
             .output()
-        {
-            Ok(out) => out,
-            Err(_) => return Ok(Vec::new()),
-        };
+            .context("failed to execute `git status --porcelain=v1 -uall -z`")?;
 
         if !status_out.status.success() {
-            return Ok(Vec::new());
+            let stderr = String::from_utf8_lossy(&status_out.stderr);
+            return Err(anyhow!(
+                "`git status --porcelain=v1 -uall -z` failed inside git repository `{}`: {}",
+                root.display(),
+                stderr.trim()
+            ));
         }
 
         for raw in parse_porcelain_z(&status_out.stdout) {
@@ -458,6 +618,44 @@ fn parse_nul_paths(bytes: &[u8]) -> Vec<String> {
         .collect()
 }
 
+/// Parse `git diff --name-status -z` output, including BOTH old and new paths for `R`/`C` entries.
+fn parse_name_status_z(bytes: &[u8]) -> Vec<String> {
+    let tokens: Vec<&[u8]> = bytes.split(|&b| b == 0).collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        let status = tokens[i];
+        if status.is_empty() {
+            i += 1;
+            continue;
+        }
+        let first = status[0];
+        if first == b'R' || first == b'C' {
+            if let Some(old_path) = tokens.get(i + 1)
+                && !old_path.is_empty()
+            {
+                out.push(String::from_utf8_lossy(old_path).to_string());
+            }
+            if let Some(new_path) = tokens.get(i + 2)
+                && !new_path.is_empty()
+            {
+                out.push(String::from_utf8_lossy(new_path).to_string());
+            }
+            i += 3;
+        } else {
+            if let Some(path) = tokens.get(i + 1)
+                && !path.is_empty()
+            {
+                out.push(String::from_utf8_lossy(path).to_string());
+            }
+            i += 2;
+        }
+    }
+    out
+}
+
+/// Parse `git status --porcelain=v1 -uall -z` output, including BOTH destination and original
+/// paths for `R`/`C` entries.
 fn parse_porcelain_z(bytes: &[u8]) -> Vec<String> {
     let entries: Vec<&[u8]> = bytes.split(|&b| b == 0).collect();
     let mut out = Vec::new();
@@ -476,6 +674,11 @@ fn parse_porcelain_z(bytes: &[u8]) -> Vec<String> {
         }
         // Renames/copies emit an extra NUL-terminated original path right after the new path.
         if x == b'R' || y == b'R' || x == b'C' || y == b'C' {
+            if let Some(orig) = entries.get(i + 1)
+                && !orig.is_empty()
+            {
+                out.push(String::from_utf8_lossy(orig).to_string());
+            }
             i += 2;
         } else {
             i += 1;
