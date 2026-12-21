@@ -12,7 +12,7 @@ use std::process::ExitCode;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
-use crate::commands::{check, context, hook, init, research, show, taste, view};
+use crate::commands::{check, context, hook, init, research, show, taste, verify, view};
 use crate::workspace::resolve_root;
 
 /// Cantus: zero-LLM, Git-native engineering truth manifest, research & spikes, bounded hook context, human overview, and taste ledger.
@@ -32,8 +32,10 @@ struct Cli {
 enum Command {
     /// Idempotently initialize `cantus.toml`, `.cantus/taste.md`, `docs/00-cantus.md`, and 4 universal skills.
     Init(init::InitArgs),
-    /// Validate `cantus.toml` path bindings, topic ownership, contract hierarchy, module topology, import rules, doc health, and diff impact.
+    /// Validate `cantus.toml` path bindings, topic ownership, contract hierarchy, module topology, import/pattern rules, doc health, and diff impact.
     Check(check::CheckArgs),
+    /// Execute declared `[[verifier]]` commands from `cantus.toml` in order and emit structured results.
+    Verify(verify::VerifyArgs),
     /// Compile bounded governance context for a target file or PreToolUse hook payload.
     Context(context::ContextArgs),
     /// Display a contract's metadata and full markdown document.
@@ -71,6 +73,10 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
             let root = resolve_root(cli.root.as_deref(), false)?;
             check::run(&root, args)
         }
+        Command::Verify(args) => {
+            let root = resolve_root(cli.root.as_deref(), false)?;
+            verify::run(&root, args)
+        }
         Command::Context(args) => context::run(cli.root.as_deref(), args),
         Command::Show(args) => {
             let root = resolve_root(cli.root.as_deref(), false)?;
@@ -89,8 +95,12 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
             research::run(&root, args)
         }
         Command::Taste(args) => {
-            let root = resolve_root(cli.root.as_deref(), false)?;
-            taste::run(&root, args)
+            if taste::is_global_only(args) {
+                taste::run_global(args)
+            } else {
+                let root = resolve_root(cli.root.as_deref(), false)?;
+                taste::run(&root, args)
+            }
         }
         Command::Hook(args) => {
             let root = resolve_root(cli.root.as_deref(), false)?;

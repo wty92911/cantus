@@ -19,12 +19,16 @@ fn repo_root_manifest_path() -> PathBuf {
 }
 
 fn run_cantus(root: &Path, args: &[&str]) -> Output {
-    Command::new(cantus_bin())
-        .arg("--root")
-        .arg(root)
-        .args(args)
-        .output()
-        .expect("failed to run cantus binary")
+    run_cantus_with_env(root, args, &[("CANTUS_GLOBAL_TASTE", "")])
+}
+
+fn run_cantus_with_env(root: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
+    let mut cmd = Command::new(cantus_bin());
+    cmd.arg("--root").arg(root).args(args);
+    for &(k, v) in envs {
+        cmd.env(k, v);
+    }
+    cmd.output().expect("failed to run cantus binary")
 }
 
 fn run_cantus_stdin(root: &Path, args: &[&str], stdin_payload: &str) -> Output {
@@ -32,6 +36,7 @@ fn run_cantus_stdin(root: &Path, args: &[&str], stdin_payload: &str) -> Output {
         .arg("--root")
         .arg(root)
         .args(args)
+        .env("CANTUS_GLOBAL_TASTE", "")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1172,4 +1177,447 @@ fn test_taste_flywheel_end_to_end() {
     assert_eq!(list_unpromoted.status.code(), Some(0));
     let remaining: Value = serde_json::from_slice(&list_unpromoted.stdout).unwrap();
     assert!(remaining.as_array().unwrap().is_empty());
+}
+
+#[test]
+fn test_verify_runs_verifiers_in_order_with_only_required_only_and_json() {
+    let tmp = tempdir().unwrap();
+    fs::write(
+        tmp.path().join("cantus.toml"),
+        r#"
+version = 1
+
+[project]
+name = "verify-demo"
+
+[[verifier]]
+id = "step-1"
+cmd = "echo first-ok"
+required = true
+
+[[verifier]]
+id = "step-optional-fail"
+cmd = "echo optional-err >&2 && exit 3"
+required = false
+
+[[verifier]]
+id = "step-required-fail"
+cmd = "echo req-err >&2 && exit 2"
+required = true
+"#,
+    )
+    .unwrap();
+
+    // 1. Running all verifiers fails with exit 1 because `step-required-fail` is required,
+    //    while preserving declaration order in JSON output.
+    let all_out = run_cantus(tmp.path(), &["verify", "--json"]);
+    assert_eq!(all_out.status.code(), Some(1));
+    let all_json: Value = serde_json::from_slice(&all_out.stdout).unwrap();
+    assert_eq!(all_json["ok"], Value::Bool(false));
+    assert_eq!(all_json["passed_count"], 1);
+    assert_eq!(all_json["failed_count"], 2);
+    assert_eq!(all_json["required_failed_count"], 1);
+    let results = all_json["results"].as_array().unwrap();
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0]["id"], "step-1");
+    assert_eq!(results[0]["passed"], Value::Bool(true));
+    assert_eq!(results[1]["id"], "step-optional-fail");
+    assert_eq!(results[1]["passed"], Value::Bool(false));
+    assert_eq!(results[1]["exit_code"], 3);
+    assert_eq!(results[2]["id"], "step-required-fail");
+    assert_eq!(results[2]["passed"], Value::Bool(false));
+    assert_eq!(results[2]["exit_code"], 2);
+
+    // 2. `--only step-1,step-optional-fail` exits 0 because the only failure is optional.
+    let opt_out = run_cantus(
+        tmp.path(),
+        &["verify", "--only", "step-1,step-optional-fail", "--json"],
+    );
+    assert_eq!(opt_out.status.code(), Some(0));
+    let opt_json: Value = serde_json::from_slice(&opt_out.stdout).unwrap();
+    assert_eq!(opt_json["ok"], Value::Bool(true));
+    assert_eq!(opt_json["passed_count"], 1);
+    assert_eq!(opt_json["failed_count"], 1);
+    assert_eq!(opt_json["required_failed_count"], 0);
+
+    // 3. `--required-only` skips `step-optional-fail`.
+    let req_out = run_cantus(tmp.path(), &["verify", "--required-only", "--json"]);
+    assert_eq!(req_out.status.code(), Some(1));
+    let req_json: Value = serde_json::from_slice(&req_out.stdout).unwrap();
+    let req_ids: Vec<&str> = req_json["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(req_ids, vec!["step-1", "step-required-fail"]);
+
+    // 4. Unknown `--only` ID fails fast with exit 1 and actionable stderr.
+    let bad_only = run_cantus(tmp.path(), &["verify", "--only", "nonexistent"]);
+    assert_eq!(bad_only.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&bad_only.stderr).contains("unknown verifier"),
+        "stderr: {}",
+        String::from_utf8_lossy(&bad_only.stderr)
+    );
+}
+
+#[test]
+fn test_cross_language_pattern_rules_block_swift_rust_ts_go_py_and_hint_in_context() {
+    let tmp = tempdir().unwrap();
+    fs::create_dir_all(tmp.path().join("docs")).unwrap();
+    fs::create_dir_all(tmp.path().join("macos/Sources/TacetApp")).unwrap();
+    fs::create_dir_all(tmp.path().join("crates/core/src")).unwrap();
+    fs::create_dir_all(tmp.path().join("web")).unwrap();
+    fs::create_dir_all(tmp.path().join("scripts")).unwrap();
+
+    fs::write(
+        tmp.path().join("docs/00.md"),
+        "# MIXED-00\n\nMixed Rust + Swift contract.\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("cantus.toml"),
+        r#"
+version = 1
+
+[project]
+name = "tacet-sim"
+
+[[contract]]
+id = "MIXED-00"
+path = "docs/00.md"
+paths = ["macos/Sources/", "crates/core/"]
+summary = "Mixed language boundaries."
+
+[[pattern_rule]]
+name = "no-swiftui-animation"
+paths = ["macos/Sources/"]
+extensions = ["swift"]
+patterns = ["withAnimation"]
+allowed_paths = ["macos/Sources/TacetApp/LegacyAllowed.swift"]
+reason = "No implicit/explicit SwiftUI animations."
+
+[[pattern_rule]]
+name = "no-osascript"
+extensions = ["rs", "swift", "py", "ts", "go"]
+patterns = ["osascript"]
+reason = "Forbid osascript shelling out."
+
+[[pattern_rule]]
+name = "no-eval-regex"
+extensions = ["ts"]
+patterns = ["\\beval\\s*\\("]
+regex = true
+reason = "Forbid dynamic eval."
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        tmp.path().join("macos/Sources/TacetApp/AppView.swift"),
+        "// withAnimation is banned\nstruct AppView {\n  func go() { withAnimation { } }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.path()
+            .join("macos/Sources/TacetApp/LegacyAllowed.swift"),
+        "func ok() { withAnimation { } }\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("crates/core/src/lib.rs"),
+        "pub fn bad() { let _ = std::process::Command::new(\"osascript\"); }\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("web/index.ts"),
+        "export function run(s: string) { return eval(s); }\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("scripts/clean.py"),
+        "# osascript comment is ignored\nval = 7 // 2\n",
+    )
+    .unwrap();
+
+    // 1. `cantus check --json` catches all 3 forbidden patterns with exact file:line locations.
+    let check_out = run_cantus(tmp.path(), &["check", "--json"]);
+    assert_eq!(check_out.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&check_out.stdout).unwrap();
+    let errors = report["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 3, "unexpected errors: {report}");
+    assert!(errors.iter().any(|e| {
+        e["kind"] == "forbidden_pattern"
+            && e["subject"] == "no-swiftui-animation"
+            && e["location"] == "macos/Sources/TacetApp/AppView.swift:3"
+    }));
+    assert!(errors.iter().any(|e| {
+        e["kind"] == "forbidden_pattern"
+            && e["subject"] == "no-osascript"
+            && e["location"] == "crates/core/src/lib.rs:1"
+    }));
+    assert!(errors.iter().any(|e| {
+        e["kind"] == "forbidden_pattern"
+            && e["subject"] == "no-eval-regex"
+            && e["location"] == "web/index.ts:1"
+    }));
+
+    // 2. `cantus context` proactively surfaces applicable `pattern_rule` for Swift target.
+    let ctx_out = run_cantus(
+        tmp.path(),
+        &[
+            "context",
+            "--for-path",
+            "macos/Sources/TacetApp/AppView.swift",
+            "--format",
+            "hook",
+        ],
+    );
+    assert_eq!(ctx_out.status.code(), Some(0));
+    let ctx_text = String::from_utf8_lossy(&ctx_out.stdout);
+    assert!(ctx_text.contains("forbid_patterns: withAnimation, osascript"));
+}
+
+#[test]
+fn test_global_taste_inheritance_no_global_and_taste_add_shortcut() {
+    let tmp = tempdir().unwrap();
+    setup_real_cantus_bootstrap(tmp.path());
+
+    let global_dir = tempdir().unwrap();
+    let global_taste_path = global_dir.path().join("global-taste.md");
+    let global_taste_str = global_taste_path.to_string_lossy().to_string();
+
+    // 1. Add a global taste rule via one-line `cantus taste add --global` from OUTSIDE any repo.
+    let outside_dir = tempdir().unwrap();
+    let add_global = Command::new(cantus_bin())
+        .current_dir(outside_dir.path())
+        .env("CANTUS_GLOBAL_TASTE", &global_taste_str)
+        .args([
+            "taste",
+            "add",
+            "--global",
+            "--category",
+            "极简UI",
+            "--statement",
+            "低饱和极简界面，不做多余动效。",
+            "--json",
+        ])
+        .output()
+        .expect("failed to run global taste add");
+    assert_eq!(
+        add_global.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&add_global.stderr)
+    );
+    let add_global_json: Value = serde_json::from_slice(&add_global.stdout).unwrap();
+    assert_eq!(add_global_json["scope"], "global");
+    assert_eq!(add_global_json["rule"]["id"], "T-01");
+    assert_eq!(add_global_json["rule"]["source"], "global");
+    assert!(global_taste_path.is_file());
+
+    // 2. Add a repo taste rule via one-line `cantus taste add`.
+    let add_repo = run_cantus_with_env(
+        tmp.path(),
+        &[
+            "taste",
+            "add",
+            "--category",
+            "单测闭环",
+            "--statement",
+            "每次新增命令同步补齐端到端测试。",
+            "--json",
+        ],
+        &[("CANTUS_GLOBAL_TASTE", &global_taste_str)],
+    );
+    assert_eq!(add_repo.status.code(), Some(0));
+    let add_repo_json: Value = serde_json::from_slice(&add_repo.stdout).unwrap();
+    assert_eq!(add_repo_json["scope"], "repo");
+    assert_eq!(add_repo_json["rule"]["id"], "T-03");
+    assert_eq!(add_repo_json["rule"]["source"], "repo");
+
+    // 3. `cantus context` merges global + repo taste rules and labels sources.
+    let ctx_merged = run_cantus_with_env(
+        tmp.path(),
+        &[
+            "context",
+            "--for-path",
+            "crates/cantus-core/src/lib.rs",
+            "--format",
+            "json",
+        ],
+        &[("CANTUS_GLOBAL_TASTE", &global_taste_str)],
+    );
+    assert_eq!(ctx_merged.status.code(), Some(0));
+    let ctx_json: Value = serde_json::from_slice(&ctx_merged.stdout).unwrap();
+    let rules = ctx_json["taste_rules"].as_array().unwrap();
+    assert!(
+        rules
+            .iter()
+            .any(|r| r["source"] == "global" && r["category"] == "极简UI")
+    );
+    assert!(
+        rules
+            .iter()
+            .any(|r| r["source"] == "repo" && r["category"] == "单测闭环")
+    );
+
+    // 4. `--no-global` excludes global taste rules in `context`, `map`, and `view`.
+    let ctx_no_global = run_cantus_with_env(
+        tmp.path(),
+        &[
+            "context",
+            "--for-path",
+            "crates/cantus-core/src/lib.rs",
+            "--format",
+            "json",
+            "--no-global",
+        ],
+        &[("CANTUS_GLOBAL_TASTE", &global_taste_str)],
+    );
+    assert_eq!(ctx_no_global.status.code(), Some(0));
+    let ctx_ng_json: Value = serde_json::from_slice(&ctx_no_global.stdout).unwrap();
+    assert!(
+        !ctx_ng_json["taste_rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["source"] == "global")
+    );
+
+    // 5. `cantus map` & `cantus view` display merged sources (`global` and `repo`).
+    let map_out = run_cantus_with_env(
+        tmp.path(),
+        &["map"],
+        &[("CANTUS_GLOBAL_TASTE", &global_taste_str)],
+    );
+    assert_eq!(map_out.status.code(), Some(0));
+    let map_text = String::from_utf8_lossy(&map_out.stdout);
+    assert!(
+        map_text.contains("repo") && map_text.contains("global"),
+        "map: {map_text}"
+    );
+
+    let view_out = run_cantus_with_env(
+        tmp.path(),
+        &["view"],
+        &[("CANTUS_GLOBAL_TASTE", &global_taste_str)],
+    );
+    assert_eq!(view_out.status.code(), Some(0));
+    let html = fs::read_to_string(tmp.path().join(".cantus/overview.html")).unwrap();
+    assert!(html.contains(">global<"));
+    assert!(html.contains(">repo<"));
+    assert!(html.contains("极简UI"));
+}
+
+#[test]
+fn test_contract_drift_hint_emits_non_blocking_warning_in_check_and_json() {
+    let tmp = tempdir().unwrap();
+    setup_real_cantus_bootstrap(tmp.path());
+
+    run_git(tmp.path(), &["init"]);
+    run_git(tmp.path(), &["config", "user.email", "test@cantus.local"]);
+    run_git(tmp.path(), &["config", "user.name", "Cantus Test"]);
+    run_git(tmp.path(), &["add", "."]);
+    run_git(tmp.path(), &["commit", "-m", "baseline"]);
+
+    // Modify code bound to CANTUS-01 without touching `docs/01-core-validation-and-context.md`.
+    fs::write(
+        tmp.path().join("crates/cantus-core/src/lib.rs"),
+        "pub fn pure_fn() -> u32 { 99 }\n",
+    )
+    .unwrap();
+
+    // `cantus check --strict --json` MUST still exit 0 (non-blocking) while surfacing `contract_drift`.
+    let drift_out = run_cantus(tmp.path(), &["check", "--strict", "--json"]);
+    assert_eq!(drift_out.status.code(), Some(0));
+    let drift_json: Value = serde_json::from_slice(&drift_out.stdout).unwrap();
+    assert_eq!(drift_json["ok"], Value::Bool(true));
+    assert!(
+        drift_json["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["kind"] == "contract_drift"
+                && w["subject"] == "CANTUS-01"
+                && w["location"] == "docs/01-core-validation-and-context.md"),
+        "expected contract_drift warning, got: {drift_json}"
+    );
+
+    // Human output also mentions the stale contract.
+    let human_out = run_cantus(tmp.path(), &["check", "--strict"]);
+    assert_eq!(human_out.status.code(), Some(0));
+    let human_text = String::from_utf8_lossy(&human_out.stdout);
+    assert!(human_text.contains("contract_drift"));
+    assert!(human_text.contains("CANTUS-01"));
+
+    // Updating the contract doc clears the drift warning.
+    fs::write(
+        tmp.path().join("docs/01-core-validation-and-context.md"),
+        "# CANTUS-01 · Core Validation & Context\n\nUpdated invariant.\n",
+    )
+    .unwrap();
+    let synced_out = run_cantus(tmp.path(), &["check", "--strict", "--json"]);
+    assert_eq!(synced_out.status.code(), Some(0));
+    let synced_json: Value = serde_json::from_slice(&synced_out.stdout).unwrap();
+    assert!(
+        !synced_json["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["kind"] == "contract_drift")
+    );
+}
+
+#[test]
+fn test_init_solo_profile_low_ceremony_and_smooth_upgrade() {
+    let tmp = tempdir().unwrap();
+    fs::create_dir_all(tmp.path().join("src")).unwrap();
+    fs::write(tmp.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+
+    // 1. Initialize in `solo` profile.
+    let init_out = run_cantus(
+        tmp.path(),
+        &["init", "--name", "solo-app", "--profile", "solo"],
+    );
+    assert_eq!(
+        init_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    assert!(tmp.path().join("cantus.toml").is_file());
+    assert!(tmp.path().join(".cantus/taste.md").is_file());
+    assert!(tmp.path().join("docs/00-cantus.md").is_file());
+    // Low ceremony: solo does not scatter `.agents/skills/` until the user opts in via `hook install`.
+    assert!(!tmp.path().join(".agents/skills").exists());
+
+    let manifest_raw = fs::read_to_string(tmp.path().join("cantus.toml")).unwrap();
+    assert!(manifest_raw.contains("solo profile"));
+    assert!(!manifest_raw.contains("\nwatch_roots = ["));
+
+    // 2. Adding an experimental file under a new directory does NOT fail `check --strict` in solo mode.
+    run_git(tmp.path(), &["init"]);
+    run_git(tmp.path(), &["config", "user.email", "test@cantus.local"]);
+    run_git(tmp.path(), &["config", "user.name", "Cantus Test"]);
+    run_git(tmp.path(), &["add", "."]);
+    run_git(tmp.path(), &["commit", "-m", "solo baseline"]);
+
+    fs::create_dir_all(tmp.path().join("experiments")).unwrap();
+    fs::write(tmp.path().join("experiments/try.rs"), "fn exp() {}\n").unwrap();
+    let solo_check = run_cantus(tmp.path(), &["check", "--strict"]);
+    assert_eq!(solo_check.status.code(), Some(0));
+
+    // 3. Smooth upgrade to full team skeleton via `--profile team --force` installs skills without losing user taste/doc.
+    let upgrade_out = run_cantus(
+        tmp.path(),
+        &["init", "--name", "solo-app", "--profile", "team", "--force"],
+    );
+    assert_eq!(upgrade_out.status.code(), Some(0));
+    assert!(
+        tmp.path()
+            .join(".agents/skills/cantus-implement/SKILL.md")
+            .is_file()
+    );
 }

@@ -9,7 +9,8 @@ use cantus_core::{ContextBudget, compile_context, format_hook_output};
 use clap::{Args, ValueEnum};
 
 use crate::workspace::{
-    load_manifest, load_taste_rules, resolve_root, to_repo_relative, try_resolve_root_for_hook,
+    load_manifest, load_merged_taste_rules, resolve_root, to_repo_relative,
+    try_resolve_root_for_hook,
 };
 
 /// Output format for `cantus context`.
@@ -58,6 +59,10 @@ pub struct ContextArgs {
     /// Maximum UTF-8 byte size in `hook` format.
     #[arg(long, default_value_t = 1536)]
     pub max_bytes: usize,
+
+    /// Disable inheriting personal global taste (`~/.config/cantus/taste.md`).
+    #[arg(long)]
+    pub no_global: bool,
 }
 
 /// Execute `cantus context` without invoking git or cargo (guaranteed < 50 ms).
@@ -96,7 +101,7 @@ pub fn run(explicit_root: Option<&Path>, args: &ContextArgs) -> Result<ExitCode>
     };
 
     let manifest = load_manifest(&root)?;
-    let taste_rules = load_taste_rules(&root, &manifest)?;
+    let taste_rules = load_merged_taste_rules(&root, &manifest, !args.no_global)?;
     let bundle = compile_context(&manifest, &taste_rules, &rel_path);
 
     match args.format {

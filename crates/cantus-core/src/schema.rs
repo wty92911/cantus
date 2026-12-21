@@ -33,6 +33,9 @@ pub struct CantusManifest {
     /// Symbol-level import isolation rules.
     #[serde(default)]
     pub import_rule: Vec<ImportRuleDef>,
+    /// Cross-language static source pattern prohibition rules.
+    #[serde(default)]
+    pub pattern_rule: Vec<PatternRuleDef>,
     /// Machine-executable verification commands.
     #[serde(default)]
     pub verifier: Vec<VerifierDef>,
@@ -167,6 +170,48 @@ pub struct ImportRuleDef {
     pub allowed_paths: Vec<String>,
     /// Human-readable architectural rationale.
     pub reason: String,
+}
+
+/// Cross-language static source pattern prohibition rule.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PatternRuleDef {
+    /// Unique rule name.
+    pub name: String,
+    /// Optional exact files or `/` directory prefixes to scan (empty means all scanned source files).
+    #[serde(default)]
+    pub paths: Vec<String>,
+    /// Optional file extensions to scan, e.g. `["swift", "rs"]` (empty means all scanned source files).
+    #[serde(default)]
+    pub extensions: Vec<String>,
+    /// Forbidden literal substrings or regex patterns (when `regex = true`).
+    pub patterns: Vec<String>,
+    /// Interpret `patterns` as regular expressions instead of literal substrings.
+    #[serde(default)]
+    pub regex: bool,
+    /// Exact files or `/` directory prefixes exempted from this rule.
+    #[serde(default)]
+    pub allowed_paths: Vec<String>,
+    /// Human-readable architectural or taste rationale.
+    pub reason: String,
+}
+
+/// Normalize a file extension (stripping an optional leading `.` and lowercasing).
+///
+/// Returns `None` if empty or containing forbidden path/glob characters.
+pub fn normalize_extension(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let without_dot = trimmed.strip_prefix('.').unwrap_or(trimmed);
+    if without_dot.is_empty() {
+        return None;
+    }
+    if !without_dot
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+'))
+    {
+        return None;
+    }
+    Some(without_dot.to_ascii_lowercase())
 }
 
 /// Executable verification command.

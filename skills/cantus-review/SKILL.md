@@ -42,3 +42,9 @@ cantus taste record \
 ```bash
 cantus taste promote --category "<类别>" --statement "<一句话规则>" --entries <id1,id2>
 ```
+
+对于已明确的一句话长期偏好，也可直接一步写入仓库或全局（`--global`）：
+
+```bash
+cantus taste add --category "<类别>" --statement "<一句话规则>" [--global]
+```

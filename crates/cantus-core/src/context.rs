@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::schema::{CantusManifest, ContractDef};
+use crate::schema::{CantusManifest, ContractDef, normalize_extension};
 use crate::taste::TasteRule;
 use crate::validate::{normalize_rel_path, path_matches_pattern};
 
@@ -77,6 +77,19 @@ pub struct ImportRuleHint {
     pub reason: String,
 }
 
+/// Static source pattern restriction applicable to the target path.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PatternRuleHint {
+    /// Rule name.
+    pub name: String,
+    /// Forbidden literal substrings or regex patterns.
+    pub forbidden_patterns: Vec<String>,
+    /// True if patterns are interpreted as regular expressions.
+    pub regex: bool,
+    /// Rationale.
+    pub reason: String,
+}
+
 /// Structured context bundle returned by `cantus context --format json`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ContextBundle {
@@ -92,6 +105,9 @@ pub struct ContextBundle {
     pub ancestors: Vec<AncestorHint>,
     /// Import restrictions forbidding specific symbols in this file.
     pub forbidden_imports: Vec<ImportRuleHint>,
+    /// Static source pattern restrictions applicable to this file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forbidden_patterns: Vec<PatternRuleHint>,
     /// Active engineering taste rules.
     pub taste_rules: Vec<TasteRule>,
 }
@@ -99,7 +115,10 @@ pub struct ContextBundle {
 impl ContextBundle {
     /// True when the target path is outside all governed contracts and modules.
     pub fn is_empty(&self) -> bool {
-        self.module.is_none() && self.contracts.is_empty() && self.forbidden_imports.is_empty()
+        self.module.is_none()
+            && self.contracts.is_empty()
+            && self.forbidden_imports.is_empty()
+            && self.forbidden_patterns.is_empty()
     }
 }
 
@@ -205,14 +224,60 @@ pub fn compile_context(
         })
         .collect();
 
+    let target_ext = target_path_extension(&norm);
+    let forbidden_patterns: Vec<PatternRuleHint> = manifest
+        .pattern_rule
+        .iter()
+        .filter(|rule| {
+            let path_in_scope =
+                rule.paths.is_empty() || rule.paths.iter().any(|p| path_matches_pattern(&norm, p));
+            if !path_in_scope {
+                return false;
+            }
+            let ext_in_scope = if rule.extensions.is_empty() {
+                true
+            } else if let Some(ext) = target_ext.as_deref() {
+                rule.extensions
+                    .iter()
+                    .filter_map(|e| normalize_extension(e))
+                    .any(|e| e == ext)
+            } else {
+                false
+            };
+            if !ext_in_scope {
+                return false;
+            }
+            !rule
+                .allowed_paths
+                .iter()
+                .any(|p| path_matches_pattern(&norm, p))
+        })
+        .map(|rule| PatternRuleHint {
+            name: rule.name.clone(),
+            forbidden_patterns: rule.patterns.clone(),
+            regex: rule.regex,
+            reason: rule.reason.clone(),
+        })
+        .collect();
+
     ContextBundle {
         target_path: norm,
         module,
         contracts,
         ancestors,
         forbidden_imports,
+        forbidden_patterns,
         taste_rules: taste_rules.to_vec(),
     }
+}
+
+fn target_path_extension(norm_path: &str) -> Option<String> {
+    if norm_path.ends_with('/') {
+        return None;
+    }
+    let file_name = norm_path.rsplit('/').next()?;
+    let (_, ext) = file_name.rsplit_once('.')?;
+    normalize_extension(ext)
 }
 
 /// Format a [`ContextBundle`] for Hook injection under strict line & UTF-8 byte budgets.
@@ -253,6 +318,18 @@ pub fn format_hook_output(bundle: &ContextBundle, budget: &ContextBudget) -> Str
         ));
     }
 
+    if !bundle.forbidden_patterns.is_empty() {
+        let forbidden: Vec<String> = bundle
+            .forbidden_patterns
+            .iter()
+            .flat_map(|r| r.forbidden_patterns.iter().cloned())
+            .collect();
+        lines.push(format!(
+            "forbid_patterns: {}",
+            flatten_single_line(&forbidden.join(", "))
+        ));
+    }
+
     let mut first_contract_id: Option<&str> = None;
     for contract in &bundle.contracts {
         if first_contract_id.is_none() {
@@ -279,14 +356,27 @@ pub fn format_hook_output(bundle: &ContextBundle, budget: &ContextBudget) -> Str
     }
 
     if !bundle.taste_rules.is_empty() {
+        let show_source = bundle
+            .taste_rules
+            .iter()
+            .any(|r| r.source == Some(crate::TasteSource::Global));
         lines.push("taste:".to_string());
         for rule in &bundle.taste_rules {
-            lines.push(format!(
-                "  - {} [{}]: {}",
-                flatten_single_line(&rule.id),
-                flatten_single_line(&rule.category),
-                flatten_single_line(&rule.statement)
-            ));
+            match (show_source, rule.source) {
+                (true, Some(src)) => lines.push(format!(
+                    "  - {} [{}][{}]: {}",
+                    flatten_single_line(&rule.id),
+                    src.as_str(),
+                    flatten_single_line(&rule.category),
+                    flatten_single_line(&rule.statement)
+                )),
+                _ => lines.push(format!(
+                    "  - {} [{}]: {}",
+                    flatten_single_line(&rule.id),
+                    flatten_single_line(&rule.category),
+                    flatten_single_line(&rule.statement)
+                )),
+            }
         }
     }
 
@@ -447,6 +537,7 @@ reason = "pure core"
                 id: format!("T-{i:02}"),
                 category: "品味".to_string(),
                 statement: "保持克制，\n不要写多余抽象层。".to_string(),
+                source: Some(crate::TasteSource::Repo),
             })
             .collect();
 
@@ -473,5 +564,43 @@ name = "demo"
         let manifest = CantusManifest::from_toml_str(toml).unwrap();
         let bundle = compile_context(&manifest, &[], "random/notes.txt");
         assert!(format_hook_output(&bundle, &ContextBudget::default()).is_empty());
+    }
+
+    #[test]
+    fn test_should_surface_matching_pattern_rules_and_taste_sources_in_context() {
+        let toml = r#"
+version = 1
+
+[project]
+name = "tacet"
+
+[[pattern_rule]]
+name = "no-swiftui-animation"
+paths = ["macos/Sources/"]
+extensions = ["swift"]
+patterns = ["withAnimation"]
+allowed_paths = ["macos/Sources/Allowed.swift"]
+reason = "Keep UI strictly static."
+"#;
+        let manifest = CantusManifest::from_toml_str(toml).unwrap();
+        let tastes = vec![TasteRule {
+            id: "T-01".to_string(),
+            category: "UI".to_string(),
+            statement: "低饱和极简界面。".to_string(),
+            source: Some(crate::TasteSource::Global),
+        }];
+
+        let bundle = compile_context(&manifest, &tastes, "macos/Sources/AppView.swift");
+        assert_eq!(bundle.forbidden_patterns.len(), 1);
+        assert_eq!(bundle.forbidden_patterns[0].name, "no-swiftui-animation");
+        let out = format_hook_output(&bundle, &ContextBudget::default());
+        assert!(out.contains("forbid_patterns: withAnimation"));
+        assert!(out.contains("[global][UI]"));
+
+        // Exempt path and non-swift path should not match the pattern rule.
+        let allowed = compile_context(&manifest, &tastes, "macos/Sources/Allowed.swift");
+        assert!(allowed.forbidden_patterns.is_empty());
+        let rust_file = compile_context(&manifest, &tastes, "macos/Sources/helper.rs");
+        assert!(rust_file.forbidden_patterns.is_empty());
     }
 }

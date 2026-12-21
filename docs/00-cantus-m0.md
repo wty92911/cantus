@@ -8,10 +8,11 @@
 
 交付一个零运行时依赖的 Rust 单二进制 `cantus` 与 4 套宿主无关的通用 Agent 技能（Claude Code / Codex / Cursor / T3 Code / `cadre`）：
 
-1. **静态真值与依赖门禁（`cantus check`）**：`< 100 ms` 校验 `cantus.toml`——路径存在性、主题唯一性、工作区模块依赖边与环检测、包与源码级 `import_rule` 隔离、以及基于 `git diff` 的影响面与 `unmapped_changes`（含 rename 源路径）；
-2. **编辑前自动约束注入（`cantus context` + `cantus hook install`）**：按宿主协议（Claude Code `PreToolUse` JSON / Cursor `preToolUse` JSON / 终端纯文本）在 `< 50 ms` 内返回 `<= 20 行 / <= 1,536 字节` 的精简约束，不靠 Agent 自律，也不塞入全量文档；
-3. **前置调研与 Spike 验证（`cantus research`）**：将参考仓库安全隔离挂载到 `.vendors/`（校验独立 Git 顶层与 origin，绝不误操作主仓库），生成 1 页 `Study` / `Spike` 卡片，并通过 `cantus research verify` 校验已完成卡片含实测数据与 `GO / NO-GO` 结论；
-4. **工程偏好账本与提炼（`cantus taste`）**：本地 SQLite（WAL + 跨进程写锁事务）记录人类纠偏四元组 `(scope, ai_proposal, human_decision, reason)`，支持按领域聚类导出（`distill`）并原子写入 `.cantus/taste.md`（`promote`），供实现与独立只读评审读取。
+1. **静态真值与跨语言依赖/模式门禁（`cantus check`）**：`< 100 ms` 校验 `cantus.toml`——路径存在性、主题唯一性、工作区模块依赖边与环检测、包与源码级 `[[import_rule]]` 隔离、跨语言（`.rs`/`.swift`/`.ts`/`.tsx`/`.go`/`.py` 等）字面/正则 `[[pattern_rule]]` 禁令，以及基于 `git diff` 的影响面、`contract_drift` 契约新鲜度非阻断提醒与 `unmapped_changes`（含 rename 源路径）；
+2. **一键验收门禁（`cantus verify`）**：按声明顺序执行 `cantus.toml` 中的 `[[verifier]]`，支持 `--json`、`--only <id>`、`--required-only`，消除 `Makefile` 与清单命令重复维护；
+3. **编辑前自动约束注入（`cantus context` + `cantus hook install`）**：按宿主协议（Claude Code `PreToolUse` JSON / Cursor `preToolUse` JSON / 终端纯文本）在 `< 50 ms` 内返回 `<= 20 行 / <= 1,536 字节` 的精简约束（含适用 `pattern_rule` 与合并后的 `repo`/`global` 偏好规则），不靠 Agent 自律，也不塞入全量文档；
+4. **前置调研与 Spike 验证（`cantus research`）**：将参考仓库安全隔离挂载到 `.vendors/`（校验独立 Git 顶层与 origin，绝不误操作主仓库），生成 1 页 `Study` / `Spike` 卡片，并通过 `cantus research verify` 校验已完成卡片含实测数据与 `GO / NO-GO` 结论；
+5. **工程偏好账本与全局继承（`cantus taste`）**：支持继承 `~/.config/cantus/taste.md`（`CANTUS_GLOBAL_TASTE` 覆盖 / `--no-global` 关闭）；提供 `taste add` 一行写入仓库或 `--global` 全局规则，同时保留 SQLite（WAL + 跨进程写锁事务）`record -> distill -> promote` 完整流程。
 
 ---
 
@@ -57,12 +58,13 @@
 
 | 命令 | 定位 | 退出码 / 输出契约 | 与 `cadre` 的咬合点 |
 |---|---|---|---|
-| `cantus init [--name] [--force]` | 幂等初始化 `cantus.toml`、`.cantus/taste.md`、`docs/00-cantus.md` 与 4 套通用技能 | 幂等，不覆盖已有文件 | 新建项目起步 |
-| `cantus check [--base <ref>] [--strict] [--json]` | 全量/增量契约校验 + 依赖拓扑门禁 + `unmapped_changes` | 通过 `0`；存在硬错误 `1`；`--strict` 存在未映射变动 `2` | 直接挂入 `cadre` 的 `VER-9` 凭证命令 |
-| `cantus context [--for-path <p>] [--stdin-hook] [--format hook\|json] [--hook-host plain\|claude\|cursor]` | 精确召回治理该路径的契约摘要、不变量、依赖白名单与偏好规则 | `plain` ≤ 20 行 / ≤ 1536 字节；`claude`/`cursor` 输出宿主标准 JSON 注入字段；未命中静默 | ① 接编辑前 Hook；② 喂给 `cadre-packet` 交接包 |
+| `cantus init [--name] [--profile solo\|team] [--force]` | 幂等初始化治理骨架；`team`（默认）含完整骨架与 4 套技能，`solo` 精简低仪式感且可平滑升级 | 幂等，不覆盖已有文件 | 新建项目起步 |
+| `cantus check [--base <ref>] [--strict] [--json]` | 全量/增量契约校验 + 拓扑/导入/跨语言 `pattern_rule` 门禁 + `contract_drift` 软提醒 + `unmapped_changes` | 通过 `0`；存在硬错误 `1`；`--strict` 存在未映射变动 `2` | 直接挂入 `cadre` 的 `VER-9` 凭证命令 |
+| `cantus verify [--only <id>] [--required-only] [--json]` | 按顺序执行 `cantus.toml` 中的 `[[verifier]]` 并输出结构化耗时与状态 | 所有必选 verifier 通过 `0`；任一 `required = true` 失败 `1` | 单一验收命令源 |
+| `cantus context [--for-path <p>] [--stdin-hook] [--format hook\|json] [--hook-host plain\|claude\|cursor] [--no-global]` | 精确召回治理该路径的契约摘要、不变量、依赖/模式禁令与合并偏好规则 | `plain` ≤ 20 行 / ≤ 1536 字节；`claude`/`cursor` 输出宿主标准 JSON 注入字段；未命中静默 | ① 接编辑前 Hook；② 喂给 `cadre-packet` 交接包 |
 | `cantus show <ID> [--json]` | 查看完整契约文档 | 仓内安全路径读取，打印元数据与正文 | Agent 按需深读 |
 | `cantus research study\|spike <slug> [--vendor <url>] [--ref <ref>]` & `cantus research verify <file>` | 隔离挂载 `.vendors/` 生成 1 页调研卡片，并校验已完成卡片非空且有明确 `GO / NO-GO` 证据 | 校验通过 `0`，残留占位符或缺少实测结论返回非零 | `cadre` 探索型目标的标准产出物与门禁 |
-| `cantus taste record\|list\|distill\|promote` | 记录人工纠偏四元组、按领域聚类、原子写入 `.cantus/taste.md` | SQLite 写锁事务 + 原子落盘 | 接驳回与纠偏回调 |
+| `cantus taste record\|list\|distill\|promote\|add` | 记录纠偏、聚类提炼或一步写入仓库/`--global` 全局偏好规则 | SQLite 写锁事务 + 原子落盘 | 接驳回与纠偏回调 |
 | `cantus hook install --host claude\|cursor\|codex [--dry-run]` | 幂等合并宿主 Hook 配置并同步 4 套通用技能到 `.agents/skills/` | 保留用户已有配置；Codex 明确以 `.agents/skills/` 方式接入 | 零侵入接入现有宿主 |
 
 ---

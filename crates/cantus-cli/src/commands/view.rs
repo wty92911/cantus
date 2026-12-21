@@ -7,14 +7,14 @@ use std::process::{Command, ExitCode};
 
 use anyhow::{Context, Result};
 use cantus_core::{
-    CantusManifest, CheckReport, ContractDef, ImportRuleDef, ModuleDef, TasteRule,
-    normalize_rel_path, validate_repo,
+    CantusManifest, CheckReport, ContractDef, ImportRuleDef, ModuleDef, PatternRuleDef, TasteRule,
+    TasteSource, normalize_rel_path, validate_repo,
 };
 use clap::Args;
 use serde::Serialize;
 
 use crate::scanner::build_repo_snapshot;
-use crate::workspace::{MANIFEST_FILE, load_manifest, load_taste_rules, resolve_repo_path};
+use crate::workspace::{MANIFEST_FILE, load_manifest, load_merged_taste_rules, resolve_repo_path};
 
 /// Arguments for `cantus map`.
 #[derive(Debug, Args)]
@@ -26,6 +26,10 @@ pub struct MapArgs {
     /// Git base ref or commit SHA for diff-aware health checks.
     #[arg(long, value_name = "SHA")]
     pub base: Option<String>,
+
+    /// Disable inheriting personal global taste (`~/.config/cantus/taste.md`).
+    #[arg(long)]
+    pub no_global: bool,
 }
 
 /// Arguments for `cantus view`.
@@ -42,6 +46,10 @@ pub struct ViewArgs {
     /// Git base ref or commit SHA for diff-aware health checks.
     #[arg(long, value_name = "SHA")]
     pub base: Option<String>,
+
+    /// Disable inheriting personal global taste (`~/.config/cantus/taste.md`).
+    #[arg(long)]
+    pub no_global: bool,
 
     /// Emit JSON with output path instead of a human path line.
     #[arg(long)]
@@ -92,6 +100,7 @@ pub struct OverviewModel {
     pub contracts: Vec<ContractOverview>,
     pub modules: Vec<ModuleDef>,
     pub import_rules: Vec<ImportRuleDef>,
+    pub pattern_rules: Vec<PatternRuleDef>,
     pub taste_rules: Vec<TasteRule>,
     pub research_cards: Vec<ResearchCardOverview>,
     pub recent_rule_commits: Vec<RuleCommitOverview>,
@@ -119,6 +128,7 @@ struct MapJsonModel<'a> {
     contracts: Vec<MapJsonContract>,
     modules: &'a [ModuleDef],
     import_rules: &'a [ImportRuleDef],
+    pattern_rules: &'a [PatternRuleDef],
     taste_rules: &'a [TasteRule],
     research_cards: &'a [ResearchCardOverview],
     recent_rule_commits: &'a [RuleCommitOverview],
@@ -132,7 +142,7 @@ struct ViewJsonOutput {
 
 /// Execute `cantus map`.
 pub fn run_map(root: &Path, args: &MapArgs) -> Result<ExitCode> {
-    let model = collect_overview(root, args.base.as_deref())?;
+    let model = collect_overview(root, args.base.as_deref(), !args.no_global)?;
 
     if args.json {
         let payload = map_json_model(&model);
@@ -146,7 +156,7 @@ pub fn run_map(root: &Path, args: &MapArgs) -> Result<ExitCode> {
 
 /// Execute `cantus view`.
 pub fn run_view(root: &Path, args: &ViewArgs) -> Result<ExitCode> {
-    let model = collect_overview(root, args.base.as_deref())?;
+    let model = collect_overview(root, args.base.as_deref(), !args.no_global)?;
     let out_abs = resolve_repo_path(root, &args.out)?;
 
     if let Some(parent) = out_abs.parent() {
@@ -177,11 +187,15 @@ pub fn run_view(root: &Path, args: &ViewArgs) -> Result<ExitCode> {
 }
 
 /// Collect manifest, validation, contracts, taste rules, research cards, and git history.
-pub fn collect_overview(root: &Path, base: Option<&str>) -> Result<OverviewModel> {
+pub fn collect_overview(
+    root: &Path,
+    base: Option<&str>,
+    include_global_taste: bool,
+) -> Result<OverviewModel> {
     let manifest = load_manifest(root)?;
     let snapshot = build_repo_snapshot(root, &manifest, base)?;
     let health = validate_repo(&manifest, &snapshot);
-    let taste_rules = load_taste_rules(root, &manifest)?;
+    let taste_rules = load_merged_taste_rules(root, &manifest, include_global_taste)?;
 
     let mut contracts = Vec::new();
     for contract in &manifest.contract {
@@ -199,6 +213,7 @@ pub fn collect_overview(root: &Path, base: Option<&str>) -> Result<OverviewModel
         contracts,
         modules: manifest.module.clone(),
         import_rules: manifest.import_rule.clone(),
+        pattern_rules: manifest.pattern_rule.clone(),
         taste_rules,
         research_cards,
         recent_rule_commits,
@@ -249,6 +264,7 @@ fn map_json_model(model: &OverviewModel) -> MapJsonModel<'_> {
         contracts,
         modules: &model.modules,
         import_rules: &model.import_rules,
+        pattern_rules: &model.pattern_rules,
         taste_rules: &model.taste_rules,
         research_cards: &model.research_cards,
         recent_rule_commits: &model.recent_rule_commits,
@@ -312,19 +328,43 @@ fn print_terminal_map(model: &OverviewModel) {
             );
         }
     }
+    if !model.pattern_rules.is_empty() {
+        println!("  pattern_rules:");
+        for rule in &model.pattern_rules {
+            let mode = if rule.regex { "regex" } else { "literal" };
+            println!(
+                "    • {} ({mode}): patterns {:?} ext {:?} @ {:?} — {}",
+                rule.name, rule.patterns, rule.extensions, rule.paths, rule.reason
+            );
+        }
+    }
 
     println!("\nTaste Rules");
     let count = model.taste_rules.len();
     if count == 0 {
         println!("  0 rules");
     } else {
+        let global_count = model
+            .taste_rules
+            .iter()
+            .filter(|r| r.source == Some(TasteSource::Global))
+            .count();
+        let repo_count = count.saturating_sub(global_count);
+        let breakdown = if global_count > 0 {
+            format!(" ({repo_count} repo, {global_count} global)")
+        } else {
+            String::new()
+        };
         let preview: Vec<String> = model
             .taste_rules
             .iter()
             .take(5)
-            .map(|r| format!("{} [{}]", r.id, r.category))
+            .map(|r| match (global_count > 0, r.source) {
+                (true, Some(src)) => format!("{} [{}][{}]", r.id, src.as_str(), r.category),
+                _ => format!("{} [{}]", r.id, r.category),
+            })
             .collect();
-        println!("  {count} rules: {}", preview.join(", "));
+        println!("  {count} rules{breakdown}: {}", preview.join(", "));
         if count > 5 {
             println!("  … and {} more", count - 5);
         }
@@ -857,7 +897,14 @@ fn render_module_topology_section(model: &OverviewModel) -> String {
     for rule in &model.import_rules {
         let symbols = escape_html(&format!("{:?}", rule.symbols));
         pills.push_str(&format!(
-            r#"<span class="pill">{} — {symbols}</span>"#,
+            r#"<span class="pill">import: {} — {symbols}</span>"#,
+            escape_html(&rule.name),
+        ));
+    }
+    for rule in &model.pattern_rules {
+        let patterns = escape_html(&format!("{:?}", rule.patterns));
+        pills.push_str(&format!(
+            r#"<span class="pill">pattern: {} — {patterns}</span>"#,
             escape_html(&rule.name),
         ));
     }
@@ -1062,9 +1109,20 @@ fn render_taste_research_section(model: &OverviewModel) -> String {
         taste_col.push_str(r#"<p class="meta">No rules in taste file.</p>"#);
     } else {
         taste_col.push_str("<ul class=\"compact\">");
+        let show_source = model
+            .taste_rules
+            .iter()
+            .any(|r| r.source == Some(TasteSource::Global));
         for rule in &model.taste_rules {
+            let source_pill = match (show_source, rule.source) {
+                (true, Some(src)) => format!(
+                    r#" <span class="pill">{}</span>"#,
+                    escape_html(src.as_str())
+                ),
+                _ => String::new(),
+            };
             taste_col.push_str(&format!(
-                "<li><strong>{}</strong> [{}] — {}</li>",
+                "<li><strong>{}</strong>{source_pill} [{}] — {}</li>",
                 escape_html(&rule.id),
                 escape_html(&rule.category),
                 escape_html(&rule.statement)
@@ -1298,6 +1356,7 @@ mod tests {
             contracts: vec![],
             modules: vec![],
             import_rules: vec![],
+            pattern_rules: vec![],
             taste_rules: vec![],
             research_cards: vec![],
             recent_rule_commits: vec![],
@@ -1337,6 +1396,7 @@ mod tests {
                 allow_deps: vec![],
             }],
             import_rules: vec![],
+            pattern_rules: vec![],
             taste_rules: vec![],
             research_cards: vec![],
             recent_rule_commits: vec![],

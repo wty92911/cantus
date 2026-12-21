@@ -7,4 +7,5 @@ pub mod init;
 pub mod research;
 pub mod show;
 pub mod taste;
+pub mod verify;
 pub mod view;

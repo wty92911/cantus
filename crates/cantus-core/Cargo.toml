@@ -12,6 +12,7 @@ description = "Pure deterministic truth graph, topology validator, and bounded c
 workspace = true
 
 [dependencies]
+regex-lite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

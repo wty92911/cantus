@@ -18,5 +18,5 @@ self-check:
 
 check: lint test self-check
 
-verify: check
-	@echo "ALL CANTUS VERIFIERS PASSED"
+verify:
+	@cargo run --quiet -p cantus-cli -- verify

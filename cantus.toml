@@ -121,8 +121,17 @@ symbols = ["reqwest", "hyper", "async_openai", "anthropic"]
 allowed_paths = []
 reason = "Cantus 内核保持零网络与零 LLM 依赖；外部协作通过标准 CLI JSON 与宿主 Agent 完成。"
 
+# 跨语言静态源码模式禁令（纯内存扫描，可由高频 taste 规则直接晋升）
+[[pattern_rule]]
+name = "no-io-in-cantus-core"
+paths = ["crates/cantus-core/"]
+extensions = ["rs"]
+patterns = ["std::fs", "std::process"]
+allowed_paths = []
+reason = "cantus-core 必须保持纯内存零文件系统与零子进程依赖。"
+
 # ---------------------------------------------------------------------------
-# 四、机器可跑验收判据（Verifier：与 cadre VER-9 直接对接）
+# 四、机器可跑验收判据（Verifier：由 `cantus verify` 一键顺序执行，与 cadre VER-9 直接对接）
 # ---------------------------------------------------------------------------
 [[verifier]]
 id = "rust-gates"
@@ -132,4 +141,9 @@ required = true
 [[verifier]]
 id = "self-check"
 cmd = "cargo run --quiet -p cantus-cli -- check --strict"
+required = true
+
+[[verifier]]
+id = "research-verify"
+cmd = "cargo run --quiet -p cantus-cli -- research verify docs/research/spike-hook-latency.md"
 required = true

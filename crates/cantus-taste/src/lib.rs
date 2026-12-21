@@ -266,6 +266,7 @@ impl TasteStore {
                 id: rule_id,
                 category: category.to_string(),
                 statement: statement.to_string(),
+                source: None,
             };
             rules.push(new_rule.clone());
 
@@ -549,11 +550,13 @@ mod tests {
                 id: "T-01".to_string(),
                 category: "A".to_string(),
                 statement: "s1".to_string(),
+                source: None,
             },
             TasteRule {
                 id: "T-06".to_string(),
                 category: "B".to_string(),
                 statement: "s6".to_string(),
+                source: None,
             },
         ];
 
@@ -624,6 +627,7 @@ mod tests {
                 id: "T-01".to_string(),
                 category: "架构克制".to_string(),
                 statement: "不为假想需求提前抽象。".to_string(),
+                source: None,
             }
         );
         assert_eq!(first.entries_marked, 2);
@@ -781,6 +785,7 @@ mod tests {
             id: "T-01".to_string(),
             category: "架构克制".to_string(),
             statement: "不为假想需求提前抽象。".to_string(),
+            source: None,
         };
         let initial_md = render_taste_md(std::slice::from_ref(&pre_existing_rule));
         fs::create_dir_all(taste_md.parent().unwrap()).unwrap();

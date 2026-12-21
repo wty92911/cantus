@@ -17,8 +17,9 @@ description: Implementation worker skill for Cantus. Use when implementing tasks
      ```
    - 如输出截断并提示契约 ID，按需执行 `cantus show <CONTRACT_ID>` 展开，绝不全量翻阅无关文档。
 2. **严守边界与偏好**
-   - 严格遵守所在模块的 `allow_deps`、`[[import_rule]]` 与 `.cantus/taste.md`；
+   - 严格遵守所在模块的 `allow_deps`、`[[import_rule]]`、`[[pattern_rule]]` 与合并后的全局/仓库 `taste.md`；
    - 不写 `TODO`、死代码、废弃注释或静默跳过 lint；不修改无关模块。
 3. **自验证收口**
-   - 逐条运行 `cantus.toml` 中所有 `required = true` 的 `[[verifier]]` 命令以及 `cantus check --strict`；
+   - 运行 `cantus verify --required-only` 执行 `cantus.toml` 中所有必选 `[[verifier]]`（或单独运行 `cantus check --strict`）；
+   - 若 `cantus check` 提示 `contract_drift`（改动了契约绑定代码但未检查对应 `docs/*.md`），核对不变量是否漂移并按需同步文档；
    - 全部返回退出码 `0` 后才汇报完成，并附简短的变更摘要与实测命令结果。

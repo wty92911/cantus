@@ -136,9 +136,12 @@ fn violation_kind_label(kind: ViolationKind) -> &'static str {
         ViolationKind::ForbiddenModuleDep => "forbidden_module_dep",
         ViolationKind::ModuleCycle => "module_cycle",
         ViolationKind::ForbiddenImport => "forbidden_import",
+        ViolationKind::InvalidPatternRule => "invalid_pattern_rule",
+        ViolationKind::ForbiddenPattern => "forbidden_pattern",
         ViolationKind::DocTooLong => "doc_too_long",
         ViolationKind::DocPseudocodeBlock => "doc_pseudocode_block",
         ViolationKind::DocPlaceholder => "doc_placeholder",
+        ViolationKind::ContractDrift => "contract_drift",
         ViolationKind::UnmappedChange => "unmapped_change",
     }
 }

@@ -2,9 +2,12 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use regex_lite::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::schema::{CantusManifest, ContractDef, SUPPORTED_MANIFEST_VERSION};
+use crate::schema::{
+    CantusManifest, ContractDef, PatternRuleDef, SUPPORTED_MANIFEST_VERSION, normalize_extension,
+};
 
 /// Directed dependency edge observed between a module and a dependency package.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -76,12 +79,18 @@ pub enum ViolationKind {
     ModuleCycle,
     /// Source file or manifest imports a symbol outside `allowed_paths`.
     ForbiddenImport,
+    /// `[[pattern_rule]]` declaration has invalid extension, empty pattern, or invalid regex.
+    InvalidPatternRule,
+    /// Source file matches a forbidden `[[pattern_rule]]` outside `allowed_paths`.
+    ForbiddenPattern,
     /// Live contract document exceeds soft line threshold (consider splitting into child contracts).
     DocTooLong,
     /// Live contract document embeds a large non-diagram code block (pseudocode smell).
     DocPseudocodeBlock,
     /// Live contract document still contains `TODO` or `TBD` placeholders.
     DocPlaceholder,
+    /// Bound code changed in diff without touching the governing contract markdown file.
+    ContractDrift,
     /// Changed file inside `watch_roots` is not governed by any contract.
     UnmappedChange,
 }
@@ -124,7 +133,7 @@ pub struct CheckReport {
     pub ok: bool,
     /// Hard structural, topology, or import violations (exit code 1).
     pub errors: Vec<Violation>,
-    /// Non-fatal quality signals (e.g. doc length or pseudocode warnings).
+    /// Non-fatal quality signals (e.g. doc length, pseudocode, or contract drift warnings).
     pub warnings: Vec<Violation>,
     /// Contracts directly impacted by `changed_files`.
     pub affected_contracts: Vec<String>,
@@ -401,28 +410,82 @@ pub fn validate_repo(manifest: &CantusManifest, snapshot: &RepoSnapshot) -> Chec
         }
     }
 
+    // 4b. Validate and compile `[[pattern_rule]]` definitions.
+    let compiled_pattern_rules =
+        compile_pattern_rules(&manifest.pattern_rule, snapshot, &mut errors);
+
     for src in &snapshot.source_files {
         let norm_path = normalize_rel_path(&src.path);
-        let imported = scan_imported_symbols(&src.content);
-        if imported.is_empty() {
-            continue;
+        let ext = file_extension(&norm_path);
+        let (no_comments, no_comments_or_strings) =
+            strip_comments_and_strings_for_ext(&src.content, ext.as_deref());
+
+        if !manifest.import_rule.is_empty() {
+            let imported = scan_imported_symbols_from_stripped(
+                &no_comments,
+                &no_comments_or_strings,
+                ext.as_deref(),
+            );
+            if !imported.is_empty() {
+                for rule in &manifest.import_rule {
+                    let is_allowed = rule
+                        .allowed_paths
+                        .iter()
+                        .any(|p| path_matches_pattern(&norm_path, p));
+                    if is_allowed {
+                        continue;
+                    }
+                    for sym in &rule.symbols {
+                        if let Some(&line_no) = imported.get(sym.as_str()) {
+                            errors.push(Violation {
+                                kind: ViolationKind::ForbiddenImport,
+                                subject: rule.name.clone(),
+                                message: format!(
+                                    "symbol `{}` imported outside allowed_paths {:?}: {}",
+                                    sym, rule.allowed_paths, rule.reason
+                                ),
+                                location: Some(format!("{norm_path}:{line_no}")),
+                            });
+                        }
+                    }
+                }
+            }
         }
-        for rule in &manifest.import_rule {
-            let is_allowed = rule
-                .allowed_paths
-                .iter()
-                .any(|p| path_matches_pattern(&norm_path, p));
-            if is_allowed {
+
+        for rule in &compiled_pattern_rules {
+            if !rule.paths.is_empty()
+                && !rule
+                    .paths
+                    .iter()
+                    .any(|p| path_matches_pattern(&norm_path, p))
+            {
                 continue;
             }
-            for sym in &rule.symbols {
-                if let Some(&line_no) = imported.get(sym.as_str()) {
+            if !rule.extensions.is_empty()
+                && ext
+                    .as_deref()
+                    .is_none_or(|e| !rule.extensions.iter().any(|re| re == e))
+            {
+                continue;
+            }
+            if rule
+                .allowed_paths
+                .iter()
+                .any(|p| path_matches_pattern(&norm_path, p))
+            {
+                continue;
+            }
+
+            for matcher in &rule.matchers {
+                if let Some(line_no) = find_first_matching_line(&no_comments, matcher) {
                     errors.push(Violation {
-                        kind: ViolationKind::ForbiddenImport,
+                        kind: ViolationKind::ForbiddenPattern,
                         subject: rule.name.clone(),
                         message: format!(
-                            "symbol `{}` imported outside allowed_paths {:?}: {}",
-                            sym, rule.allowed_paths, rule.reason
+                            "forbidden pattern `{}` matched outside allowed_paths {:?}: {}",
+                            matcher.raw(),
+                            rule.allowed_paths,
+                            rule.reason
                         ),
                         location: Some(format!("{norm_path}:{line_no}")),
                     });
@@ -435,9 +498,11 @@ pub fn validate_repo(manifest: &CantusManifest, snapshot: &RepoSnapshot) -> Chec
     //    - affected_contracts: contracts whose doc or bound paths changed
     //    - ancestor_contracts: parent chain above affected_contracts
     //    - needs_recheck: child or dependent contracts whose parent/upstream contract doc changed
+    //    - stale_contracts: contracts whose bound files changed without touching their docs/*.md
     //    - unmapped_changes: changed files under watch_roots hitting no contract
     let mut affected_set: BTreeSet<String> = BTreeSet::new();
     let mut doc_changed_ids: BTreeSet<String> = BTreeSet::new();
+    let mut code_changed_by_contract: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut unmapped_set: BTreeSet<String> = BTreeSet::new();
 
     for raw_changed in &snapshot.changed_files {
@@ -454,6 +519,11 @@ pub fn validate_repo(manifest: &CantusManifest, snapshot: &RepoSnapshot) -> Chec
                 .any(|p| path_matches_pattern(&changed, p));
             if doc_matches {
                 doc_changed_ids.insert(contract.id.clone());
+            } else if bound_matches {
+                code_changed_by_contract
+                    .entry(contract.id.clone())
+                    .or_default()
+                    .insert(changed.clone());
             }
             if doc_matches || bound_matches {
                 affected_set.insert(contract.id.clone());
@@ -469,6 +539,35 @@ pub fn validate_repo(manifest: &CantusManifest, snapshot: &RepoSnapshot) -> Chec
             if in_watch_root {
                 unmapped_set.insert(changed);
             }
+        }
+    }
+
+    // Emit non-blocking contract drift warnings when bound code changed without touching docs/*.md.
+    for (contract_id, changed_files) in &code_changed_by_contract {
+        if doc_changed_ids.contains(contract_id) {
+            continue;
+        }
+        if let Some(contract) = contracts_by_id.get(contract_id.as_str()) {
+            let doc_path = normalize_rel_path(&contract.path);
+            let sample = changed_files
+                .iter()
+                .next()
+                .map(String::as_str)
+                .unwrap_or("");
+            let file_count = changed_files.len();
+            let detail = if file_count == 1 {
+                format!("`{sample}`")
+            } else {
+                format!("{file_count} files including `{sample}`")
+            };
+            warnings.push(Violation {
+                kind: ViolationKind::ContractDrift,
+                subject: contract_id.clone(),
+                message: format!(
+                    "bound code changed ({detail}) without updating contract doc `{doc_path}`; verify whether invariants or boundaries drifted"
+                ),
+                location: Some(doc_path),
+            });
         }
     }
 
@@ -872,12 +971,177 @@ fn dfs_cycle<'a>(
     state.insert(node, 2);
 }
 
+enum PatternMatcher {
+    Literal(String),
+    Regex { raw: String, regex: Regex },
+}
+
+impl PatternMatcher {
+    fn raw(&self) -> &str {
+        match self {
+            Self::Literal(s) => s.as_str(),
+            Self::Regex { raw, .. } => raw.as_str(),
+        }
+    }
+
+    fn matches_line(&self, line: &str) -> bool {
+        match self {
+            Self::Literal(pat) => line.contains(pat.as_str()),
+            Self::Regex { regex, .. } => regex.is_match(line),
+        }
+    }
+}
+
+struct CompiledPatternRule {
+    name: String,
+    paths: Vec<String>,
+    extensions: Vec<String>,
+    matchers: Vec<PatternMatcher>,
+    allowed_paths: Vec<String>,
+    reason: String,
+}
+
+fn compile_pattern_rules(
+    rules: &[PatternRuleDef],
+    snapshot: &RepoSnapshot,
+    errors: &mut Vec<Violation>,
+) -> Vec<CompiledPatternRule> {
+    let mut compiled = Vec::new();
+    let mut seen_names: HashSet<&str> = HashSet::new();
+
+    for rule in rules {
+        if rule.name.trim().is_empty() {
+            errors.push(Violation {
+                kind: ViolationKind::InvalidPatternRule,
+                subject: "pattern_rule".to_string(),
+                message: "pattern_rule `name` must not be empty".to_string(),
+                location: Some("cantus.toml".to_string()),
+            });
+        } else if !seen_names.insert(rule.name.as_str()) {
+            errors.push(Violation {
+                kind: ViolationKind::InvalidPatternRule,
+                subject: rule.name.clone(),
+                message: format!("duplicate pattern_rule name `{}`", rule.name),
+                location: Some("cantus.toml".to_string()),
+            });
+        }
+
+        for p in &rule.paths {
+            check_bound_path(p, &rule.name, snapshot, errors, false);
+        }
+        for allowed in &rule.allowed_paths {
+            check_bound_path(allowed, &rule.name, snapshot, errors, false);
+        }
+
+        let mut normalized_exts = Vec::new();
+        for raw_ext in &rule.extensions {
+            if let Some(ext) = normalize_extension(raw_ext) {
+                normalized_exts.push(ext);
+            } else {
+                errors.push(Violation {
+                    kind: ViolationKind::InvalidPatternRule,
+                    subject: rule.name.clone(),
+                    message: format!(
+                        "pattern_rule `{}` has invalid extension `{raw_ext}` (expected plain extension like `swift` or `rs`)",
+                        rule.name
+                    ),
+                    location: Some("cantus.toml".to_string()),
+                });
+            }
+        }
+
+        if rule.patterns.is_empty() {
+            errors.push(Violation {
+                kind: ViolationKind::InvalidPatternRule,
+                subject: rule.name.clone(),
+                message: format!(
+                    "pattern_rule `{}` must declare at least one pattern",
+                    rule.name
+                ),
+                location: Some("cantus.toml".to_string()),
+            });
+            continue;
+        }
+
+        let mut matchers = Vec::new();
+        for raw_pat in &rule.patterns {
+            if raw_pat.is_empty() {
+                errors.push(Violation {
+                    kind: ViolationKind::InvalidPatternRule,
+                    subject: rule.name.clone(),
+                    message: format!(
+                        "pattern_rule `{}` contains an empty pattern string",
+                        rule.name
+                    ),
+                    location: Some("cantus.toml".to_string()),
+                });
+                continue;
+            }
+            if rule.regex {
+                match Regex::new(raw_pat) {
+                    Ok(regex) => matchers.push(PatternMatcher::Regex {
+                        raw: raw_pat.clone(),
+                        regex,
+                    }),
+                    Err(err) => errors.push(Violation {
+                        kind: ViolationKind::InvalidPatternRule,
+                        subject: rule.name.clone(),
+                        message: format!(
+                            "pattern_rule `{}` has invalid regex `{raw_pat}`: {err}",
+                            rule.name
+                        ),
+                        location: Some("cantus.toml".to_string()),
+                    }),
+                }
+            } else {
+                matchers.push(PatternMatcher::Literal(raw_pat.clone()));
+            }
+        }
+
+        if !matchers.is_empty() {
+            compiled.push(CompiledPatternRule {
+                name: rule.name.clone(),
+                paths: rule.paths.clone(),
+                extensions: normalized_exts,
+                matchers,
+                allowed_paths: rule.allowed_paths.clone(),
+                reason: rule.reason.clone(),
+            });
+        }
+    }
+
+    compiled
+}
+
+fn find_first_matching_line(content: &str, matcher: &PatternMatcher) -> Option<usize> {
+    for (idx, line) in content.lines().enumerate() {
+        if matcher.matches_line(line) {
+            return Some(idx + 1);
+        }
+    }
+    None
+}
+
+fn file_extension(norm_path: &str) -> Option<String> {
+    let file_name = norm_path.rsplit('/').next()?;
+    let (_, ext) = file_name.rsplit_once('.')?;
+    normalize_extension(ext)
+}
+
 /// Deterministically extract imported root symbols -> first 1-based line number,
-/// skipping `//` comments, `/* ... */` block comments, and string literals (including
-/// multi-line Rust raw strings `r#"..."#`).
+/// skipping comments and string literals (including multi-line Rust raw strings `r#"..."#`).
 pub fn scan_imported_symbols(content: &str) -> HashMap<String, usize> {
+    let (no_comments, no_comments_or_strings) =
+        strip_comments_and_strings_for_ext(content, Some("rs"));
+    scan_imported_symbols_from_stripped(&no_comments, &no_comments_or_strings, Some("rs"))
+}
+
+fn scan_imported_symbols_from_stripped(
+    no_comments: &str,
+    no_comments_or_strings: &str,
+    ext: Option<&str>,
+) -> HashMap<String, usize> {
     let mut found: HashMap<String, usize> = HashMap::new();
-    let (no_comments, no_comments_or_strings) = strip_comments_and_strings(content);
 
     for (idx, raw_line) in no_comments_or_strings.lines().enumerate() {
         let line_no = idx + 1;
@@ -905,7 +1169,7 @@ pub fn scan_imported_symbols(content: &str) -> HashMap<String, usize> {
             && let Some(sym) = extract_leading_ident(rest)
         {
             found.entry(sym).or_insert(line_no);
-        } else if let Some(rest) = line.strip_prefix("import ")
+        } else if let Some(rest) = strip_import_prefix(line)
             && !rest.contains(" from ")
             && let Some(sym) = extract_leading_ident(rest)
         {
@@ -913,9 +1177,47 @@ pub fn scan_imported_symbols(content: &str) -> HashMap<String, usize> {
         }
     }
 
+    let is_go = ext == Some("go");
+    let mut in_go_import_block = false;
     for (idx, raw_line) in no_comments.lines().enumerate() {
         let line_no = idx + 1;
         let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+
+        if is_go {
+            if in_go_import_block {
+                if let Some(before_close) = line.split(')').next() {
+                    if let Some(pkg) = extract_first_double_quoted(before_close) {
+                        found.entry(pkg).or_insert(line_no);
+                    }
+                    if line.contains(')') {
+                        in_go_import_block = false;
+                    }
+                }
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("import")
+                && rest
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_whitespace() || c == '(')
+            {
+                let trimmed = rest.trim_start();
+                if let Some(after_paren) = trimmed.strip_prefix('(') {
+                    if let Some(pkg) = extract_first_double_quoted(after_paren) {
+                        found.entry(pkg).or_insert(line_no);
+                    }
+                    if !after_paren.contains(')') {
+                        in_go_import_block = true;
+                    }
+                } else if let Some(pkg) = extract_first_double_quoted(trimmed) {
+                    found.entry(pkg).or_insert(line_no);
+                }
+            }
+        }
+
         if line.contains(" from ")
             && let Some(pkg) = extract_quoted_after(line, " from ")
         {
@@ -927,6 +1229,42 @@ pub fn scan_imported_symbols(content: &str) -> HashMap<String, usize> {
     }
 
     found
+}
+
+fn strip_import_prefix(line: &str) -> Option<&str> {
+    if let Some(rest) = line.strip_prefix("import ") {
+        return Some(rest.trim_start());
+    }
+    // Swift supports `@testable import Foo` and access-level imports like `internal import Foo`.
+    for prefix in [
+        "@testable ",
+        "@_exported ",
+        "public ",
+        "internal ",
+        "private ",
+        "fileprivate ",
+        "package ",
+    ] {
+        if let Some(after) = line.strip_prefix(prefix) {
+            let trimmed = after.trim_start();
+            if let Some(rest) = trimmed.strip_prefix("import ") {
+                return Some(rest.trim_start());
+            }
+        }
+    }
+    None
+}
+
+fn extract_first_double_quoted(s: &str) -> Option<String> {
+    let start = s.find('"')?;
+    let inner = &s[start + 1..];
+    let end = inner.find('"')?;
+    let pkg = inner[..end].trim();
+    if pkg.is_empty() {
+        None
+    } else {
+        Some(pkg.to_string())
+    }
 }
 
 fn strip_rust_use_prefix(line: &str) -> Option<&str> {
@@ -1008,22 +1346,37 @@ fn extract_quoted_after(line: &str, marker: &str) -> Option<String> {
     }
 }
 
-fn strip_comments_and_strings(content: &str) -> (String, String) {
+fn strip_comments_and_strings_for_ext(content: &str, ext: Option<&str>) -> (String, String) {
     let mut no_comments = String::with_capacity(content.len());
     let mut code_only = String::with_capacity(content.len());
     let chars: Vec<char> = content.chars().collect();
     let len = chars.len();
     let mut i = 0;
 
+    let is_python = ext == Some("py");
+    let is_rust = ext == Some("rs");
+    let is_js_like = matches!(ext, Some("ts" | "tsx" | "js" | "jsx"));
+    let supports_single_quoted_string = is_python || is_js_like;
+    let supports_backtick_string = ext == Some("go") || is_js_like;
+
     while i < len {
-        if i + 1 < len && chars[i] == '/' && chars[i + 1] == '/' {
+        // Python `#` line comments (never treat `//` or `/*` as comments in Python).
+        if is_python && chars[i] == '#' {
             while i < len && chars[i] != '\n' {
                 i += 1;
             }
             continue;
         }
 
-        if i + 1 < len && chars[i] == '/' && chars[i + 1] == '*' {
+        // C-style `//` and `/* ... */` comments (non-Python languages).
+        if !is_python && i + 1 < len && chars[i] == '/' && chars[i + 1] == '/' {
+            while i < len && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        if !is_python && i + 1 < len && chars[i] == '/' && chars[i + 1] == '*' {
             i += 2;
             while i < len {
                 if chars[i] == '\n' {
@@ -1040,7 +1393,8 @@ fn strip_comments_and_strings(content: &str) -> (String, String) {
             continue;
         }
 
-        if let Some((prefix_len, hashes)) = detect_rust_raw_string(&chars, i) {
+        // Rust raw strings `r#"..."#` / `br#"..."#`.
+        if is_rust && let Some((prefix_len, hashes)) = detect_rust_raw_string(&chars, i) {
             for &ch in &chars[i..i + prefix_len] {
                 no_comments.push(ch);
             }
@@ -1064,8 +1418,19 @@ fn strip_comments_and_strings(content: &str) -> (String, String) {
             continue;
         }
 
-        if chars[i] == '"' {
-            no_comments.push('"');
+        // Quoted strings: `"..."`, JS/Python `'...'`, and Go/JS `` `...` ``.
+        let quote_escape = if chars[i] == '"' {
+            Some(('"', true))
+        } else if supports_single_quoted_string && chars[i] == '\'' {
+            Some(('\'', true))
+        } else if supports_backtick_string && chars[i] == '`' {
+            Some(('`', is_js_like))
+        } else {
+            None
+        };
+
+        if let Some((delim, allow_escape)) = quote_escape {
+            no_comments.push(delim);
             code_only.push(' ');
             i += 1;
             while i < len {
@@ -1074,7 +1439,7 @@ fn strip_comments_and_strings(content: &str) -> (String, String) {
                 if c == '\n' {
                     code_only.push('\n');
                     i += 1;
-                } else if c == '\\' && i + 1 < len {
+                } else if allow_escape && c == '\\' && i + 1 < len {
                     no_comments.push(chars[i + 1]);
                     if chars[i + 1] == '\n' {
                         code_only.push('\n');
@@ -1082,7 +1447,7 @@ fn strip_comments_and_strings(content: &str) -> (String, String) {
                     i += 2;
                 } else {
                     i += 1;
-                    if c == '"' {
+                    if c == delim {
                         break;
                     }
                 }
@@ -1492,6 +1857,231 @@ fn main() {}
                 .errors
                 .iter()
                 .any(|v| v.kind == ViolationKind::ModuleCycle)
+        );
+    }
+
+    #[test]
+    fn test_should_enforce_cross_language_pattern_rules_with_literal_regex_and_allowlist() {
+        let toml = r#"
+version = 1
+
+[project]
+name = "tacet"
+
+[[pattern_rule]]
+name = "no-swiftui-animation"
+paths = ["macos/Sources/"]
+extensions = [".swift"]
+patterns = ["withAnimation"]
+allowed_paths = ["macos/Sources/Allowed.swift"]
+reason = "Tacet forbids SwiftUI animations."
+
+[[pattern_rule]]
+name = "no-osascript"
+extensions = ["rs", "swift", "py", "ts", "go"]
+patterns = ["osascript"]
+reason = "Never shell out to osascript."
+
+[[pattern_rule]]
+name = "no-raw-html-regex"
+extensions = ["tsx", "ts"]
+patterns = ["dangerouslySetInnerHTML\\s*="]
+regex = true
+reason = "Avoid XSS sink."
+"#;
+        let manifest = CantusManifest::from_toml_str(toml).unwrap();
+        let mut snap = RepoSnapshot::default();
+        snap.existing_dirs.insert("macos/".to_string());
+        snap.existing_dirs.insert("macos/Sources/".to_string());
+        snap.existing_files
+            .insert("macos/Sources/AppView.swift".to_string());
+        snap.existing_files
+            .insert("macos/Sources/Allowed.swift".to_string());
+        snap.existing_files
+            .insert("crates/daemon/src/main.rs".to_string());
+        snap.existing_files.insert("scripts/helper.py".to_string());
+        snap.existing_files.insert("web/App.tsx".to_string());
+        snap.existing_files.insert("cmd/agent/main.go".to_string());
+
+        // 1. Swift file violating withAnimation on line 3 (line 1 comment ignored).
+        snap.source_files.push(SourceFile {
+            path: "macos/Sources/AppView.swift".to_string(),
+            content: "// Never call withAnimation here\nfunc tap() {\n    withAnimation { shown = true }\n}\n"
+                .to_string(),
+        });
+        // 2. Allowlisted Swift file should NOT trigger.
+        snap.source_files.push(SourceFile {
+            path: "macos/Sources/Allowed.swift".to_string(),
+            content: "func ok() { withAnimation {} }\n".to_string(),
+        });
+        // 3. Rust file invoking osascript inside string literal SHOULD trigger.
+        snap.source_files.push(SourceFile {
+            path: "crates/daemon/src/main.rs".to_string(),
+            content: "fn run() {\n    let _ = Command::new(\"osascript\");\n}\n".to_string(),
+        });
+        // 4. Python file mentioning osascript only in `#` comment should NOT trigger (and `//` division is kept).
+        snap.source_files.push(SourceFile {
+            path: "scripts/helper.py".to_string(),
+            content: "# osascript is forbidden\nx = 10 // 2\n".to_string(),
+        });
+        // 5. TSX file matching regex pattern SHOULD trigger.
+        snap.source_files.push(SourceFile {
+            path: "web/App.tsx".to_string(),
+            content: "export const C = () => <div dangerouslySetInnerHTML = {{ __html: x }} />;\n"
+                .to_string(),
+        });
+        // 6. Go file with osascript in raw backtick string SHOULD trigger.
+        snap.source_files.push(SourceFile {
+            path: "cmd/agent/main.go".to_string(),
+            content: "package main\n// osascript comment\nconst cmd = `/usr/bin/osascript`\n"
+                .to_string(),
+        });
+
+        let report = validate_repo(&manifest, &snap);
+        assert!(!report.ok);
+        let pattern_errors: Vec<&Violation> = report
+            .errors
+            .iter()
+            .filter(|v| v.kind == ViolationKind::ForbiddenPattern)
+            .collect();
+        assert_eq!(pattern_errors.len(), 4, "got: {pattern_errors:?}");
+        assert!(
+            pattern_errors
+                .iter()
+                .any(|v| v.subject == "no-swiftui-animation"
+                    && v.location.as_deref() == Some("macos/Sources/AppView.swift:3"))
+        );
+        assert!(pattern_errors.iter().any(|v| v.subject == "no-osascript"
+            && v.location.as_deref() == Some("crates/daemon/src/main.rs:2")));
+        assert!(
+            pattern_errors
+                .iter()
+                .any(|v| v.subject == "no-raw-html-regex"
+                    && v.location.as_deref() == Some("web/App.tsx:1"))
+        );
+        assert!(
+            pattern_errors.iter().any(|v| v.subject == "no-osascript"
+                && v.location.as_deref() == Some("cmd/agent/main.go:3"))
+        );
+    }
+
+    #[test]
+    fn test_should_reject_invalid_pattern_rule_regex_and_extension() {
+        let toml = r#"
+version = 1
+
+[project]
+name = "demo"
+
+[[pattern_rule]]
+name = "bad-regex"
+extensions = ["*.rs"]
+patterns = ["[unclosed"]
+regex = true
+reason = "test"
+"#;
+        let manifest = CantusManifest::from_toml_str(toml).unwrap();
+        let snap = RepoSnapshot::default();
+        let report = validate_repo(&manifest, &snap);
+        assert!(!report.ok);
+        let invalid_count = report
+            .errors
+            .iter()
+            .filter(|v| v.kind == ViolationKind::InvalidPatternRule)
+            .count();
+        assert_eq!(invalid_count, 2);
+    }
+
+    #[test]
+    fn test_should_scan_swift_go_and_python_imports() {
+        let toml = r#"
+version = 1
+
+[project]
+name = "polyglot"
+
+[[import_rule]]
+name = "no-net-http"
+symbols = ["net/http", "WebKit", "requests"]
+allowed_paths = []
+reason = "Keep offline."
+"#;
+        let manifest = CantusManifest::from_toml_str(toml).unwrap();
+        let mut snap = RepoSnapshot::default();
+        snap.source_files.push(SourceFile {
+            path: "macos/App.swift".to_string(),
+            content: "// import WebKit\n@testable import WebKit\n".to_string(),
+        });
+        snap.source_files.push(SourceFile {
+            path: "cmd/main.go".to_string(),
+            content: "package main\nimport (\n\t\"fmt\"\n\t\"net/http\"\n)\n".to_string(),
+        });
+        snap.source_files.push(SourceFile {
+            path: "tools/clean.py".to_string(),
+            content: "# import requests\nprint('ok')\n".to_string(),
+        });
+
+        let report = validate_repo(&manifest, &snap);
+        assert!(!report.ok);
+        let import_errs: Vec<&Violation> = report
+            .errors
+            .iter()
+            .filter(|v| v.kind == ViolationKind::ForbiddenImport)
+            .collect();
+        assert_eq!(import_errs.len(), 2, "got: {import_errs:?}");
+        assert!(
+            import_errs
+                .iter()
+                .any(|v| v.location.as_deref() == Some("macos/App.swift:2"))
+        );
+        assert!(
+            import_errs
+                .iter()
+                .any(|v| v.location.as_deref() == Some("cmd/main.go:4"))
+        );
+    }
+
+    #[test]
+    fn test_should_emit_non_blocking_contract_drift_warning_when_code_changes_without_doc() {
+        let manifest = sample_manifest();
+        let mut snap = base_snapshot();
+
+        // Case 1: code changed, doc NOT changed -> non-blocking ContractDrift warning.
+        snap.changed_files = vec!["crates/core/src/lib.rs".to_string()];
+        let report1 = validate_repo(&manifest, &snap);
+        assert!(report1.ok);
+        assert!(
+            report1
+                .warnings
+                .iter()
+                .any(|w| w.kind == ViolationKind::ContractDrift
+                    && w.subject == "C-00"
+                    && w.location.as_deref() == Some("docs/00.md"))
+        );
+
+        // Case 2: code AND doc both changed -> no ContractDrift warning.
+        snap.changed_files = vec![
+            "crates/core/src/lib.rs".to_string(),
+            "docs/00.md".to_string(),
+        ];
+        let report2 = validate_repo(&manifest, &snap);
+        assert!(report2.ok);
+        assert!(
+            !report2
+                .warnings
+                .iter()
+                .any(|w| w.kind == ViolationKind::ContractDrift)
+        );
+
+        // Case 3: only doc changed -> no ContractDrift warning.
+        snap.changed_files = vec!["docs/00.md".to_string()];
+        let report3 = validate_repo(&manifest, &snap);
+        assert!(report3.ok);
+        assert!(
+            !report3
+                .warnings
+                .iter()
+                .any(|w| w.kind == ViolationKind::ContractDrift)
         );
     }
 }

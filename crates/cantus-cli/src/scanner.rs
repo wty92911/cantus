@@ -7,18 +7,19 @@ use std::process::Command;
 
 use anyhow::{Context, Result, anyhow};
 use cantus_core::{
-    CantusManifest, ModuleEdge, RepoSnapshot, SourceFile, normalize_rel_path, path_matches_pattern,
+    CantusManifest, ModuleEdge, RepoSnapshot, SourceFile, normalize_extension, normalize_rel_path,
+    path_matches_pattern,
 };
 use serde::Deserialize;
 
-/// Maximum source file size scanned for symbol imports (512 KiB).
+/// Maximum source file size scanned for symbol imports and pattern rules (512 KiB).
 const MAX_SOURCE_BYTES: u64 = 512 * 1024;
 
 /// Directory names always excluded from repository walking.
 const IGNORED_DIRS: &[&str] = &[".git", "target", "node_modules", ".vendors"];
 
-/// Source file extensions scanned for `[[import_rule]]` compliance.
-const SOURCE_EXTENSIONS: &[&str] = &["rs", "ts", "tsx", "js", "jsx", "py"];
+/// Default source file extensions scanned for `[[import_rule]]` and `[[pattern_rule]]` compliance.
+const SOURCE_EXTENSIONS: &[&str] = &["rs", "swift", "ts", "tsx", "js", "jsx", "go", "py"];
 
 /// Build a full [`RepoSnapshot`] for `root` against `manifest`.
 pub fn build_repo_snapshot(
@@ -30,12 +31,14 @@ pub fn build_repo_snapshot(
 
     let ignored_rel_dirs = build_ignored_rel_dirs(manifest);
     let ignored_file_prefixes = build_ignored_file_prefixes(manifest);
+    let scan_extensions = build_scan_extensions(manifest);
 
     walk_repo(
         root,
         root,
         &ignored_rel_dirs,
         &ignored_file_prefixes,
+        &scan_extensions,
         &mut snapshot,
     )?;
 
@@ -87,11 +90,24 @@ fn build_ignored_file_prefixes(manifest: &CantusManifest) -> Vec<String> {
     prefixes
 }
 
+fn build_scan_extensions(manifest: &CantusManifest) -> HashSet<String> {
+    let mut exts: HashSet<String> = SOURCE_EXTENSIONS.iter().map(|s| (*s).to_string()).collect();
+    for rule in &manifest.pattern_rule {
+        for raw_ext in &rule.extensions {
+            if let Some(norm) = normalize_extension(raw_ext) {
+                exts.insert(norm);
+            }
+        }
+    }
+    exts
+}
+
 fn walk_repo(
     root: &Path,
     dir: &Path,
     ignored_rel_dirs: &HashSet<String>,
     ignored_file_prefixes: &[String],
+    scan_extensions: &HashSet<String>,
     snapshot: &mut RepoSnapshot,
 ) -> Result<()> {
     let entries = fs::read_dir(dir)
@@ -136,6 +152,7 @@ fn walk_repo(
                 &path,
                 ignored_rel_dirs,
                 ignored_file_prefixes,
+                scan_extensions,
                 snapshot,
             )?;
         } else if file_type.is_file() {
@@ -144,7 +161,7 @@ fn walk_repo(
             }
             snapshot.existing_files.insert(rel.clone());
 
-            if is_scannable_source(&path)
+            if is_scannable_source(&path, scan_extensions)
                 && let Ok(meta) = entry.metadata()
                 && meta.len() <= MAX_SOURCE_BYTES
                 && let Ok(content) = fs::read_to_string(&path)
@@ -159,13 +176,11 @@ fn walk_repo(
     Ok(())
 }
 
-fn is_scannable_source(path: &Path) -> bool {
+fn is_scannable_source(path: &Path, scan_extensions: &HashSet<String>) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
     };
-    SOURCE_EXTENSIONS
-        .iter()
-        .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+    scan_extensions.contains(&ext.to_ascii_lowercase())
 }
 
 #[derive(Debug, Deserialize)]

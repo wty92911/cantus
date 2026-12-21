@@ -4,10 +4,16 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
 use cantus_core::validate::has_forbidden_path_syntax;
-use cantus_core::{CantusManifest, TasteRule, normalize_rel_path, parse_taste_md};
+use cantus_core::{
+    CantusManifest, TasteRule, TasteSource, merge_taste_rules, normalize_rel_path, parse_taste_md,
+    parse_taste_md_with_source,
+};
 
 /// Manifest file name at the root of a Cantus-managed repository.
 pub const MANIFEST_FILE: &str = "cantus.toml";
+
+/// Optional environment variable overriding the global personal taste file path.
+pub const GLOBAL_TASTE_ENV: &str = "CANTUS_GLOBAL_TASTE";
 
 /// Resolve the repository root directory.
 ///
@@ -160,7 +166,7 @@ pub fn resolve_repo_path(root: &Path, raw_rel: &str) -> Result<PathBuf> {
     Ok(resolved)
 }
 
-/// Load taste rules from `manifest.project.taste_file` if it exists; returns empty vec if absent.
+/// Load repository-local taste rules from `manifest.project.taste_file` if it exists.
 pub fn load_taste_rules(root: &Path, manifest: &CantusManifest) -> Result<Vec<TasteRule>> {
     let taste_path = resolve_repo_path(root, &manifest.project.taste_file)?;
     if !taste_path.is_file() {
@@ -169,6 +175,79 @@ pub fn load_taste_rules(root: &Path, manifest: &CantusManifest) -> Result<Vec<Ta
     let raw = std::fs::read_to_string(&taste_path)
         .with_context(|| format!("failed to read `{}`", taste_path.display()))?;
     Ok(parse_taste_md(&raw))
+}
+
+/// Resolve the personal global taste markdown path.
+///
+/// - Honors `CANTUS_GLOBAL_TASTE` when set (empty value disables global taste).
+/// - Defaults to `~/.config/cantus/taste.md`.
+pub fn resolve_global_taste_path() -> Option<PathBuf> {
+    if let Ok(raw_env) = std::env::var(GLOBAL_TASTE_ENV) {
+        let trimmed = raw_env.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        return Some(expand_leading_tilde(trimmed));
+    }
+
+    home_dir().map(|home| home.join(".config").join("cantus").join("taste.md"))
+}
+
+/// Load global personal taste rules tagged with [`TasteSource::Global`]; returns empty if absent.
+pub fn load_global_taste_rules() -> Result<Vec<TasteRule>> {
+    let Some(global_path) = resolve_global_taste_path() else {
+        return Ok(Vec::new());
+    };
+    if !global_path.is_file() {
+        return Ok(Vec::new());
+    }
+    let raw = std::fs::read_to_string(&global_path)
+        .with_context(|| format!("failed to read global taste `{}`", global_path.display()))?;
+    Ok(parse_taste_md_with_source(&raw, TasteSource::Global))
+}
+
+/// Load and merge repository taste rules with optional personal global taste rules,
+/// tagging every rule with its origin (`repo` or `global`).
+pub fn load_merged_taste_rules(
+    root: &Path,
+    manifest: &CantusManifest,
+    include_global: bool,
+) -> Result<Vec<TasteRule>> {
+    let repo_rules: Vec<TasteRule> = load_taste_rules(root, manifest)?
+        .into_iter()
+        .map(|mut r| {
+            r.source = Some(TasteSource::Repo);
+            r
+        })
+        .collect();
+
+    if !include_global {
+        return Ok(repo_rules);
+    }
+
+    let global_rules = load_global_taste_rules()?;
+    Ok(merge_taste_rules(global_rules, repo_rules))
+}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+fn expand_leading_tilde(raw: &str) -> PathBuf {
+    if raw == "~"
+        && let Some(home) = home_dir()
+    {
+        return home;
+    }
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"))
+        && let Some(home) = home_dir()
+    {
+        return home.join(rest);
+    }
+    PathBuf::from(raw)
 }
 
 /// Convert an absolute or repo-relative path into a normalized repo-relative POSIX path.
