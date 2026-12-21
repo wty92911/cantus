@@ -21,16 +21,13 @@ pub struct CantusManifest {
     pub version: u32,
     /// Project-level paths, watch roots, and doc quality thresholds.
     pub project: ProjectConfig,
-    /// Declared topic vocabulary.
-    #[serde(default)]
-    pub topic: Vec<TopicDef>,
     /// Live contracts bound to exact files or directory prefixes.
     #[serde(default)]
     pub contract: Vec<ContractDef>,
     /// Module topology registry.
     #[serde(default)]
     pub module: Vec<ModuleDef>,
-    /// Symbol-level import isolation rules.
+    /// Package & symbol-level import isolation rules.
     #[serde(default)]
     pub import_rule: Vec<ImportRuleDef>,
     /// Cross-language static source pattern prohibition rules.
@@ -61,18 +58,12 @@ impl CantusManifest {
 pub struct ProjectConfig {
     /// Repository or workspace name.
     pub name: String,
-    /// Optional one-line project purpose shown in `cantus map` and `cantus view`.
+    /// Optional one-line project purpose shown in `cantus map`.
     #[serde(default)]
     pub description: Option<String>,
     /// Relative path to the human-curated taste rules markdown file.
     #[serde(default = "default_taste_file")]
     pub taste_file: String,
-    /// Relative path to the local SQLite taste ledger.
-    #[serde(default = "default_taste_db")]
-    pub taste_db: String,
-    /// Relative path to the isolated `.vendors` directory for `cantus research`.
-    #[serde(default = "default_vendors_dir")]
-    pub vendors_dir: String,
     /// Directory prefixes whose source changes should be covered by at least one contract.
     #[serde(default)]
     pub watch_roots: Vec<String>,
@@ -88,31 +79,12 @@ fn default_taste_file() -> String {
     ".cantus/taste.md".to_string()
 }
 
-fn default_taste_db() -> String {
-    ".cantus/taste.db".to_string()
-}
-
-fn default_vendors_dir() -> String {
-    ".vendors".to_string()
-}
-
 fn default_max_doc_lines() -> usize {
     DEFAULT_MAX_DOC_LINES
 }
 
 fn default_max_code_block_lines() -> usize {
     DEFAULT_MAX_CODE_BLOCK_LINES
-}
-
-/// Single declared topic in the repository vocabulary.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct TopicDef {
-    /// Canonical topic identifier.
-    pub id: String,
-    /// Optional search aliases for agents and reviewers.
-    #[serde(default)]
-    pub aka: Vec<String>,
 }
 
 /// A live contract bound to exact files or `/` directory prefixes.
@@ -129,7 +101,7 @@ pub struct ContractDef {
     /// Optional upstream contract IDs this contract depends on.
     #[serde(default)]
     pub depends_on: Vec<String>,
-    /// Canonical topics owned exclusively by this contract.
+    /// Topic keys owned exclusively by this contract (checked for repo-wide uniqueness).
     #[serde(default)]
     pub owns: Vec<String>,
     /// Exact files or `/` directory prefixes governed by this contract.
@@ -150,14 +122,14 @@ pub struct ModuleDef {
     pub name: String,
     /// Directory prefix (ending with `/`) owning this module's source files.
     pub path: String,
-    /// Architectural role label (e.g. `domain`, `storage`, `app`).
+    /// Architectural role label (e.g. `domain`, `app`).
     pub role: String,
     /// Allowed intra-workspace module dependencies.
     #[serde(default)]
     pub allow_deps: Vec<String>,
 }
 
-/// Symbol-level import boundary rule.
+/// Package & symbol-level import boundary rule.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ImportRuleDef {
@@ -220,7 +192,7 @@ pub fn normalize_extension(raw: &str) -> Option<String> {
 pub struct VerifierDef {
     /// Unique verifier ID.
     pub id: String,
-    /// Shell command executed by CI / `cadre`.
+    /// Shell command executed by `cantus verify` / CI.
     pub cmd: String,
     /// Whether passing is mandatory.
     #[serde(default = "default_true")]

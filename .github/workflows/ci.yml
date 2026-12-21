@@ -48,6 +48,3 @@ jobs:
           else
             cargo run --quiet -p cantus-cli -- check --strict
           fi
-
-      - name: Verify research Spike cards
-        run: cargo run --quiet -p cantus-cli -- research verify docs/research/spike-hook-latency.md

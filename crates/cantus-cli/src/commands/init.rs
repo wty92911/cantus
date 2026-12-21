@@ -41,13 +41,11 @@ pub fn run(root: &Path, args: &InitArgs) -> Result<ExitCode> {
     let taste_path = root.join(".cantus/taste.md");
     let doc_path = root.join("docs/00-cantus.md");
 
-    // 1. Write `cantus.toml` (only if absent unless `--force`).
     if manifest_path.exists() && !args.force {
         println!("skipped  {MANIFEST_FILE} (already exists; pass --force to overwrite)");
     } else {
         let existed = manifest_path.exists();
-        let manifest_content = render_starter_manifest(root, &project_name);
-        fs::write(&manifest_path, manifest_content)
+        fs::write(&manifest_path, render_starter_manifest(root, &project_name))
             .with_context(|| format!("failed to write `{}`", manifest_path.display()))?;
         println!(
             "{}  {MANIFEST_FILE}",
@@ -55,7 +53,6 @@ pub fn run(root: &Path, args: &InitArgs) -> Result<ExitCode> {
         );
     }
 
-    // 2. Write `.cantus/taste.md` if absent.
     if taste_path.exists() {
         println!("skipped  .cantus/taste.md (already exists)");
     } else {
@@ -63,13 +60,11 @@ pub fn run(root: &Path, args: &InitArgs) -> Result<ExitCode> {
             fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create `{}`", parent.display()))?;
         }
-        let starter_rules = starter_taste_rules();
-        fs::write(&taste_path, render_taste_md(&starter_rules))
+        fs::write(&taste_path, render_taste_md(&starter_taste_rules()))
             .with_context(|| format!("failed to write `{}`", taste_path.display()))?;
         println!("created  .cantus/taste.md");
     }
 
-    // 3. Write `docs/00-cantus.md` if absent.
     if doc_path.exists() {
         println!("skipped  docs/00-cantus.md (already exists)");
     } else {
@@ -80,12 +75,6 @@ pub fn run(root: &Path, args: &InitArgs) -> Result<ExitCode> {
         fs::write(&doc_path, render_starter_contract_doc(&project_name))
             .with_context(|| format!("failed to write `{}`", doc_path.display()))?;
         println!("created  docs/00-cantus.md");
-    }
-
-    // 4. Install the 4 universal skills into `.agents/skills/` without overwriting existing files.
-    let installed_skills = crate::commands::hook::sync_embedded_skills(root, false)?;
-    for rel in &installed_skills {
-        println!("created  {rel}");
     }
 
     println!("cantus initialized in {}", root.display());
@@ -122,13 +111,7 @@ version = 1
 [project]
 name = {escaped_name}
 taste_file = ".cantus/taste.md"
-taste_db = ".cantus/taste.db"
-vendors_dir = ".vendors"
 watch_roots = [{watch_roots_toml}]
-
-[[topic]]
-id = "architecture"
-aka = ["boundaries", "invariants", "overview"]
 
 [[contract]]
 id = "CANTUS-00"
@@ -140,7 +123,7 @@ paths = [
 summary = "Top-level architecture contract for {project_name}: boundaries, invariants, and verification gates."
 invariants = [
   "Bind contracts to exact files or `/` directory prefixes; never use fragile globs.",
-  "Every topic has exactly one owning contract across the repository.",
+  "Every topic in `owns` has exactly one owning contract across the repository.",
   "Keep architecture boundaries verifiable by deterministic static checks.",
 ]
 "#
@@ -184,7 +167,7 @@ fn render_starter_contract_doc(project_name: &str) -> String {
 ## 2. Non-Negotiable Invariants
 
 1. All path bindings in `cantus.toml` must point to existing files or `/` directory prefixes.
-2. Each declared `[[topic]]` has exactly one owning `[[contract]]`.
+2. Each `owns` topic has at most one owning `[[contract]]`.
 3. Cross-module dependencies follow the acyclic `[[module]]` topology.
 
 ## 3. Verification Gates

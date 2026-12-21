@@ -2,7 +2,6 @@
 resolver = "2"
 members = [
     "crates/cantus-core",
-    "crates/cantus-taste",
     "crates/cantus-cli",
 ]
 
@@ -25,12 +24,9 @@ panic = "deny"
 
 [workspace.dependencies]
 cantus-core = { path = "crates/cantus-core" }
-cantus-taste = { path = "crates/cantus-taste" }
 anyhow = "1"
-chrono = { version = "0.4", features = ["clock", "serde"] }
 clap = { version = "4.5", features = ["derive"] }
 regex-lite = "0.1"
-rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"

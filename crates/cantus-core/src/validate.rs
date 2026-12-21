@@ -45,6 +45,8 @@ pub struct RepoSnapshot {
     pub source_files: Vec<SourceFile>,
     /// Contract markdown contents keyed by normalized relative path for doc quality checks.
     pub contract_docs: BTreeMap<String, String>,
+    /// Research cards under `docs/research/*.md` keyed by normalized relative path.
+    pub research_docs: BTreeMap<String, String>,
     /// Changed file paths (from `git diff` / working tree) for impact & unmapped detection.
     pub changed_files: Vec<String>,
 }
@@ -59,8 +61,6 @@ pub enum ViolationKind {
     InvalidPathPattern,
     /// Bound file or directory does not exist on disk.
     MissingPath,
-    /// Topic referenced in `owns` was never declared in `[[topic]]`.
-    UndeclaredTopic,
     /// Two contracts claim ownership of the same topic.
     DuplicateTopicOwner,
     /// Duplicate contract ID.
@@ -83,6 +83,8 @@ pub enum ViolationKind {
     InvalidPatternRule,
     /// Source file matches a forbidden `[[pattern_rule]]` outside `allowed_paths`.
     ForbiddenPattern,
+    /// Research Spike/Study card under `docs/research/` is incomplete or lacks a GO/NO-GO verdict.
+    InvalidResearchCard,
     /// Live contract document exceeds soft line threshold (consider splitting into child contracts).
     DocTooLong,
     /// Live contract document embeds a large non-diagram code block (pseudocode smell).
@@ -204,21 +206,16 @@ pub fn validate_repo(manifest: &CantusManifest, snapshot: &RepoSnapshot) -> Chec
     }
 
     // 0. Validate project configured paths against traversal/absolute syntax.
-    for (field, raw) in [
-        ("project.taste_file", manifest.project.taste_file.as_str()),
-        ("project.taste_db", manifest.project.taste_db.as_str()),
-        ("project.vendors_dir", manifest.project.vendors_dir.as_str()),
-    ] {
-        if has_forbidden_path_syntax(raw) {
-            errors.push(Violation {
-                kind: ViolationKind::InvalidPathPattern,
-                subject: field.to_string(),
-                message: format!(
-                    "project path `{raw}` uses forbidden absolute, glob, or traversal syntax"
-                ),
-                location: Some("cantus.toml".to_string()),
-            });
-        }
+    if has_forbidden_path_syntax(&manifest.project.taste_file) {
+        errors.push(Violation {
+            kind: ViolationKind::InvalidPathPattern,
+            subject: "project.taste_file".to_string(),
+            message: format!(
+                "project path `{}` uses forbidden absolute, glob, or traversal syntax",
+                manifest.project.taste_file
+            ),
+            location: Some("cantus.toml".to_string()),
+        });
     }
 
     // 1. Validate watch_roots syntax & existence.
@@ -226,8 +223,7 @@ pub fn validate_repo(manifest: &CantusManifest, snapshot: &RepoSnapshot) -> Chec
         check_bound_path(root, "project.watch_roots", snapshot, &mut errors, true);
     }
 
-    // 2. Validate declared topics, unique contract IDs, topic ownership, contract paths, and doc quality.
-    let declared_topics: HashSet<&str> = manifest.topic.iter().map(|t| t.id.as_str()).collect();
+    // 2. Validate unique contract IDs, topic ownership uniqueness, contract paths, and doc quality.
     let mut contracts_by_id: BTreeMap<&str, &ContractDef> = BTreeMap::new();
     let mut topic_owners: HashMap<&str, &str> = HashMap::new();
 
@@ -279,17 +275,7 @@ pub fn validate_repo(manifest: &CantusManifest, snapshot: &RepoSnapshot) -> Chec
         }
 
         for topic_id in &contract.owns {
-            if !declared_topics.contains(topic_id.as_str()) {
-                errors.push(Violation {
-                    kind: ViolationKind::UndeclaredTopic,
-                    subject: contract.id.clone(),
-                    message: format!(
-                        "contract `{}` owns undeclared topic `{}`; declare it in [[topic]] first",
-                        contract.id, topic_id
-                    ),
-                    location: Some("cantus.toml".to_string()),
-                });
-            } else if let Some(prev_owner) = topic_owners.insert(topic_id.as_str(), &contract.id) {
+            if let Some(prev_owner) = topic_owners.insert(topic_id.as_str(), &contract.id) {
                 errors.push(Violation {
                     kind: ViolationKind::DuplicateTopicOwner,
                     subject: topic_id.clone(),
@@ -309,6 +295,9 @@ pub fn validate_repo(manifest: &CantusManifest, snapshot: &RepoSnapshot) -> Chec
 
     // 2b. Validate contract hierarchy (`parent` & `depends_on` existence + acyclicity).
     validate_contract_graph(&manifest.contract, &contracts_by_id, &mut errors);
+
+    // 2c. Validate research Spike / Study cards under `docs/research/*.md`.
+    validate_research_docs(&snapshot.research_docs, &mut errors);
 
     // 3. Validate modules, allow_deps, cycles, and observed dependency edges.
     let mut modules_by_name: BTreeMap<&str, &crate::schema::ModuleDef> = BTreeMap::new();
@@ -530,7 +519,7 @@ pub fn validate_repo(manifest: &CantusManifest, snapshot: &RepoSnapshot) -> Chec
                 matched_any = true;
             }
         }
-        if !matched_any {
+        if !matched_any && snapshot.existing_files.contains(&changed) {
             let in_watch_root = manifest
                 .project
                 .watch_roots
@@ -860,6 +849,119 @@ fn contains_placeholder_token(line: &str) -> bool {
     outside_backticks
         .split(|c: char| !c.is_ascii_alphanumeric())
         .any(|word| matches!(word, "TBD" | "TODO"))
+}
+
+fn validate_research_docs(research_docs: &BTreeMap<String, String>, errors: &mut Vec<Violation>) {
+    for (raw_path, content) in research_docs {
+        let path = normalize_rel_path(raw_path);
+        let file_name = path.rsplit('/').next().unwrap_or(path.as_str());
+        let is_spike = file_name.starts_with("spike-");
+        let is_study = file_name.starts_with("study-");
+        if !is_spike && !is_study {
+            continue;
+        }
+
+        let mut reasons = Vec::new();
+        if content.trim().is_empty() {
+            reasons.push("research card is empty");
+        }
+        if content.lines().any(contains_tbd_outside_backticks) {
+            reasons.push("research card still contains `TBD` placeholder");
+        }
+        if is_spike && !has_spike_verdict(content) {
+            reasons.push("spike card must include an explicit `Decision: GO` or `Decision: NO-GO`");
+        }
+        if is_study
+            && (!has_non_empty_h2(content, "Adopted") || !has_non_empty_h2(content, "Avoided"))
+        {
+            reasons
+                .push("study card must include non-empty `## Adopted` and `## Avoided` sections");
+        }
+
+        for reason in reasons {
+            errors.push(Violation {
+                kind: ViolationKind::InvalidResearchCard,
+                subject: file_name.to_string(),
+                message: reason.to_string(),
+                location: Some(path.clone()),
+            });
+        }
+    }
+}
+
+fn contains_tbd_outside_backticks(line: &str) -> bool {
+    let mut outside = String::with_capacity(line.len());
+    let mut in_tick = false;
+    for ch in line.chars() {
+        if ch == '`' {
+            in_tick = !in_tick;
+            outside.push(' ');
+        } else if !in_tick {
+            outside.push(ch);
+        }
+    }
+    outside
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| word.eq_ignore_ascii_case("TBD"))
+}
+
+fn has_spike_verdict(content: &str) -> bool {
+    for raw_line in content.lines() {
+        let cleaned: String = raw_line
+            .trim()
+            .trim_start_matches(['-', '*', ' '])
+            .chars()
+            .filter(|&c| c != '`' && c != '*')
+            .collect();
+        let Some(rest) = cleaned.strip_prefix("Decision:") else {
+            continue;
+        };
+        let val = rest.trim();
+        if val.contains('|') {
+            continue;
+        }
+        if val == "GO"
+            || val == "NO-GO"
+            || val.starts_with("GO ")
+            || val.starts_with("GO(")
+            || val.starts_with("GO—")
+            || val.starts_with("GO:")
+            || val.starts_with("NO-GO ")
+            || val.starts_with("NO-GO(")
+            || val.starts_with("NO-GO—")
+            || val.starts_with("NO-GO:")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_non_empty_h2(content: &str, heading_name: &str) -> bool {
+    let mut in_section = false;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(heading) = trimmed.strip_prefix("## ") {
+            if in_section {
+                break;
+            }
+            let h = heading.trim();
+            if h.eq_ignore_ascii_case(heading_name)
+                || h.to_ascii_lowercase()
+                    .starts_with(&format!("{} ", heading_name.to_ascii_lowercase()))
+            {
+                in_section = true;
+            }
+            continue;
+        }
+        if in_section && !trimmed.is_empty() && !trimmed.starts_with("```") {
+            let body = trimmed.trim_start_matches(['-', '*', ' ']).trim();
+            if !body.is_empty() && !body.ends_with(':') {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn check_bound_path(
@@ -1539,10 +1641,6 @@ version = 1
 name = "demo"
 watch_roots = ["crates/"]
 
-[[topic]]
-id = "core-arch"
-aka = ["架构"]
-
 [[contract]]
 id = "C-00"
 path = "docs/00.md"
@@ -1612,13 +1710,6 @@ version = 1
 [project]
 name = "demo"
 watch_roots = ["crates/"]
-
-[[topic]]
-id = "root"
-[[topic]]
-id = "child"
-[[topic]]
-id = "peer"
 
 [[contract]]
 id = "ROOT-00"
@@ -1768,6 +1859,8 @@ summary = "B"
             content: "// rusqlite::Connection is ignored in comment\nuse rusqlite::Connection;\n"
                 .to_string(),
         });
+        snap.existing_files
+            .insert("crates/orphan/src/lib.rs".to_string());
         snap.changed_files
             .push("crates/orphan/src/lib.rs".to_string());
 
@@ -2082,6 +2175,42 @@ reason = "Keep offline."
                 .warnings
                 .iter()
                 .any(|w| w.kind == ViolationKind::ContractDrift)
+        );
+    }
+
+    #[test]
+    fn test_should_validate_research_spike_and_study_cards() {
+        let manifest = sample_manifest();
+        let mut snap = base_snapshot();
+
+        // Incomplete spike (TBD + no GO/NO-GO) fails.
+        snap.research_docs.insert(
+            "docs/research/spike-bad.md".to_string(),
+            "# Spike\n\n- Decision: TBD\n".to_string(),
+        );
+        // Valid spike passes.
+        snap.research_docs.insert(
+            "docs/research/spike-good.md".to_string(),
+            "# Spike\n\n- Decision: GO\n".to_string(),
+        );
+        // Valid study passes.
+        snap.research_docs.insert(
+            "docs/research/study-good.md".to_string(),
+            "# Study\n\n## Adopted\n- Clean core.\n\n## Avoided\n- Bloat.\n".to_string(),
+        );
+
+        let report = validate_repo(&manifest, &snap);
+        assert!(!report.ok);
+        let card_errs: Vec<&Violation> = report
+            .errors
+            .iter()
+            .filter(|v| v.kind == ViolationKind::InvalidResearchCard)
+            .collect();
+        assert!(!card_errs.is_empty());
+        assert!(
+            card_errs
+                .iter()
+                .all(|v| v.location.as_deref() == Some("docs/research/spike-bad.md"))
         );
     }
 }

@@ -1,4 +1,4 @@
-//! Pure parsing and rendering for `.cantus/taste.md` and taste records.
+//! Pure parsing, merging, and rendering for `.cantus/taste.md` and global personal taste.
 
 use std::collections::HashSet;
 
@@ -15,7 +15,7 @@ pub enum TasteSource {
 }
 
 impl TasteSource {
-    /// Short lowercase label used in CLI and HTML output.
+    /// Short lowercase label used in CLI output.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Global => "global",
@@ -24,12 +24,12 @@ impl TasteSource {
     }
 }
 
-/// A single promoted engineering taste rule stored in `.cantus/taste.md`.
+/// A single engineering taste rule stored in `taste.md`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TasteRule {
     /// Stable rule ID such as `T-01`.
     pub id: String,
-    /// Short category label such as `架构克制`.
+    /// Short category label such as `职责边界优先`.
     pub category: String,
     /// One-sentence operational rule.
     pub statement: String,
@@ -38,27 +38,7 @@ pub struct TasteRule {
     pub source: Option<TasteSource>,
 }
 
-/// One captured human correction / rejection tuple stored in SQLite.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct TasteEntry {
-    /// Auto-incrementing entry ID.
-    pub id: i64,
-    /// Scope or topic tag (e.g. `arch`, `docs`, `cli`).
-    pub scope: String,
-    /// Summary of what the AI originally proposed or did.
-    pub ai_proposal: String,
-    /// What the human lead decided instead.
-    pub human_decision: String,
-    /// Concise underlying rationale.
-    pub reason: String,
-    /// RFC 3339 timestamp.
-    pub created_at: String,
-    /// If already promoted into `taste.md`, the resulting rule ID.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub promoted_rule_id: Option<String>,
-}
-
-/// Parse `- **T-01 [Category]**：Statement` lines from `.cantus/taste.md`.
+/// Parse `- **T-01 [Category]**：Statement` lines from a taste markdown file.
 pub fn parse_taste_md(content: &str) -> Vec<TasteRule> {
     let mut rules = Vec::new();
     for raw_line in content.lines() {
@@ -141,11 +121,11 @@ pub fn merge_taste_rules(global: Vec<TasteRule>, repo: Vec<TasteRule>) -> Vec<Ta
     merged
 }
 
-/// Render a canonical `.cantus/taste.md` document from ordered rules.
+/// Render a canonical `taste.md` document from ordered rules.
 pub fn render_taste_md(rules: &[TasteRule]) -> String {
     let mut out = String::from(
-        "# Taste · 工程品味规则（由人类纠偏持续蒸馏）\n\n\
-         > 本文件由 `cantus taste promote` 维护，供所有 Worker 与跨模型只读 Critic 加载。\n\
+        "# Taste · 工程偏好规则\n\n\
+         > 本文件由 `cantus taste add` 或人工维护，供实现与独立只读评审加载。\n\
          > 每条规则保持一句话；无实证支撑或长期不触发的规则应及时退役。\n\n",
     );
     for rule in rules {
@@ -174,11 +154,11 @@ mod tests {
 
     #[test]
     fn test_should_roundtrip_taste_md() {
-        let sample = "# Taste\n\n- **T-01 [架构克制]**：不为假想需求提前抽象。\n- **T-02 [文档准入]**: 只写读代码推不出的内容。\n";
+        let sample = "# Taste\n\n- **T-01 [职责边界优先]**：不为假想需求提前抽象。\n- **T-02 [文档准入]**: 只写读代码推不出的内容。\n";
         let rules = parse_taste_md(sample);
         assert_eq!(rules.len(), 2);
         assert_eq!(rules[0].id, "T-01");
-        assert_eq!(rules[0].category, "架构克制");
+        assert_eq!(rules[0].category, "职责边界优先");
         assert_eq!(rules[1].id, "T-02");
         assert_eq!(next_rule_id(&rules), "T-03");
 
@@ -190,18 +170,18 @@ mod tests {
     #[test]
     fn test_should_merge_global_and_repo_taste_with_source_and_dedup() {
         let global = parse_taste_md_with_source(
-            "- **T-01 [平实命名]**：一律使用直白工程术语。\n- **T-02 [架构克制]**：不为假想需求提前抽象。\n",
+            "- **T-01 [平实命名]**：一律使用直白工程术语。\n- **T-02 [职责边界优先]**：不为假想需求提前抽象。\n",
             TasteSource::Global,
         );
         let repo = parse_taste_md_with_source(
-            "- **T-01 [架构克制]**：不为假想需求提前抽象。\n- **T-02 [测试门禁]**：每次改动附带自动化回归测试。\n",
+            "- **T-01 [职责边界优先]**：不为假想需求提前抽象。\n- **T-02 [测试门禁]**：每次改动附带自动化回归测试。\n",
             TasteSource::Repo,
         );
 
         let merged = merge_taste_rules(global, repo);
         assert_eq!(merged.len(), 3);
         assert_eq!(merged[0].source, Some(TasteSource::Repo));
-        assert_eq!(merged[0].category, "架构克制");
+        assert_eq!(merged[0].category, "职责边界优先");
         assert_eq!(merged[1].source, Some(TasteSource::Repo));
         assert_eq!(merged[1].category, "测试门禁");
         assert_eq!(merged[2].source, Some(TasteSource::Global));

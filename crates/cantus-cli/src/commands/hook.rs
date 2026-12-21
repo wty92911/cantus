@@ -1,4 +1,4 @@
-//! `cantus hook install` — idempotently wire host hooks (Claude Code, Cursor) or Codex skills.
+//! `cantus hook install` — idempotently wire host hooks (Claude Code, Cursor) or Codex skill.
 
 use std::fs;
 use std::path::Path;
@@ -15,25 +15,8 @@ const CLAUDE_HOOK_COMMAND: &str = "cantus context --stdin-hook --format hook --h
 /// Hook invocation command wired into Cursor `.cursor/hooks.json`.
 const CURSOR_HOOK_COMMAND: &str = "cantus context --stdin-hook --format hook --hook-host cursor";
 
-/// Embedded universal Cantus skills synced into `.agents/skills/`.
-const EMBEDDED_SKILLS: &[(&str, &str)] = &[
-    (
-        "cantus-research",
-        include_str!("../../../../skills/cantus-research/SKILL.md"),
-    ),
-    (
-        "cantus-arch",
-        include_str!("../../../../skills/cantus-arch/SKILL.md"),
-    ),
-    (
-        "cantus-implement",
-        include_str!("../../../../skills/cantus-implement/SKILL.md"),
-    ),
-    (
-        "cantus-review",
-        include_str!("../../../../skills/cantus-review/SKILL.md"),
-    ),
-];
+/// Embedded universal Cantus skill synced into `.agents/skills/cantus/SKILL.md`.
+const EMBEDDED_SKILL_CONTENT: &str = include_str!("../../../../skills/cantus/SKILL.md");
 
 /// Target agent host for `cantus hook install`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -42,7 +25,7 @@ pub enum HookHost {
     Claude,
     /// Cursor IDE / CLI (`.cursor/hooks.json`).
     Cursor,
-    /// OpenAI Codex (`.agents/skills/` skill-driven discovery).
+    /// OpenAI Codex (`.agents/skills/cantus/SKILL.md`).
     Codex,
 }
 
@@ -67,7 +50,7 @@ pub struct HookArgs {
 /// Subcommands under `cantus hook`.
 #[derive(Debug, Subcommand)]
 pub enum HookCommand {
-    /// Install host hook wiring (Claude Code / Cursor) or Codex skills idempotently without clobbering existing settings.
+    /// Install host hook wiring (Claude Code / Cursor) or Codex skill idempotently.
     Install(HookInstallArgs),
 }
 
@@ -107,11 +90,11 @@ pub fn run(root: &Path, args: &HookArgs) -> Result<ExitCode> {
 }
 
 fn run_install(root: &Path, args: &HookInstallArgs) -> Result<ExitCode> {
-    let skills_installed = sync_embedded_skills(root, args.dry_run)?;
+    let skills_installed = sync_embedded_skill(root, args.dry_run)?;
     let mut report = match args.host {
         HookHost::Claude => install_claude(root, args.dry_run)?,
         HookHost::Cursor => install_cursor(root, args.dry_run)?,
-        HookHost::Codex => install_codex(root, args.dry_run)?,
+        HookHost::Codex => install_codex(&skills_installed, args.dry_run),
     };
     report.skills_installed = skills_installed;
 
@@ -134,22 +117,17 @@ fn run_install(root: &Path, args: &HookInstallArgs) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// Idempotently sync the 4 universal Cantus skills into `.agents/skills/` without overwriting
-/// any existing skill files. Returns the list of newly installed (or would-be-installed) paths.
-pub fn sync_embedded_skills(root: &Path, dry_run: bool) -> Result<Vec<String>> {
-    let mut installed = Vec::new();
-    for &(name, content) in EMBEDDED_SKILLS {
-        let rel = format!(".agents/skills/{name}/SKILL.md");
-        let abs = root.join(&rel);
-        if abs.exists() {
-            continue;
-        }
-        if !dry_run {
-            write_file_creating_parents(&abs, content)?;
-        }
-        installed.push(rel);
+/// Idempotently sync the single universal Cantus skill into `.agents/skills/cantus/SKILL.md`.
+pub fn sync_embedded_skill(root: &Path, dry_run: bool) -> Result<Vec<String>> {
+    let rel = ".agents/skills/cantus/SKILL.md";
+    let abs = root.join(rel);
+    if abs.exists() {
+        return Ok(Vec::new());
     }
-    Ok(installed)
+    if !dry_run {
+        write_file_creating_parents(&abs, EMBEDDED_SKILL_CONTENT)?;
+    }
+    Ok(vec![rel.to_string()])
 }
 
 fn install_claude(root: &Path, dry_run: bool) -> Result<HookInstallReport> {
@@ -271,18 +249,14 @@ fn install_cursor(root: &Path, dry_run: bool) -> Result<HookInstallReport> {
     })
 }
 
-fn install_codex(root: &Path, dry_run: bool) -> Result<HookInstallReport> {
-    let rel_path = ".agents/skills/cantus-context/SKILL.md";
-    let abs_path = root.join(rel_path);
+fn install_codex(skills_installed: &[String], dry_run: bool) -> HookInstallReport {
+    let rel_path = ".agents/skills/cantus/SKILL.md";
+    let notice = "Codex uses skill-driven discovery under `.agents/skills/cantus/SKILL.md`; \
+         before editing any file run `cantus context --for-path <path> --format hook`, \
+         and before finishing run `cantus verify`.";
 
-    let skill_doc = render_codex_skill();
-    let notice = "Note: Codex uses skill-driven discovery under `.agents/skills/` rather than a PreToolUse hook. \
-         Installed `.agents/skills/cantus-{research,arch,implement,review,context}/SKILL.md`; \
-         before editing any file, run `cantus context --for-path <path> --format hook`, \
-         and before finishing, run `cantus check --strict`.";
-
-    if abs_path.exists() {
-        return Ok(HookInstallReport {
+    if skills_installed.is_empty() {
+        return HookInstallReport {
             host: HookHost::Codex.as_str().to_string(),
             target_path: rel_path.to_string(),
             status: "already_installed".to_string(),
@@ -290,14 +264,10 @@ fn install_codex(root: &Path, dry_run: bool) -> Result<HookInstallReport> {
             skills_installed: Vec::new(),
             message: format!("`{rel_path}` already exists; left untouched. {notice}"),
             preview: None,
-        });
+        };
     }
 
-    if !dry_run {
-        write_file_creating_parents(&abs_path, &skill_doc)?;
-    }
-
-    Ok(HookInstallReport {
+    HookInstallReport {
         host: HookHost::Codex.as_str().to_string(),
         target_path: rel_path.to_string(),
         status: if dry_run {
@@ -307,9 +277,9 @@ fn install_codex(root: &Path, dry_run: bool) -> Result<HookInstallReport> {
         },
         dry_run,
         skills_installed: Vec::new(),
-        message: format!("Wrote Codex skill wiring at `{rel_path}`. {notice}"),
-        preview: dry_run.then_some(skill_doc),
-    })
+        message: format!("Installed Codex skill at `{rel_path}`. {notice}"),
+        preview: dry_run.then(|| EMBEDDED_SKILL_CONTENT.to_string()),
+    }
 }
 
 fn read_or_init_json_object(path: &Path) -> Result<Value> {
@@ -390,30 +360,4 @@ fn write_file_creating_parents(path: &Path, content: &str) -> Result<()> {
             .with_context(|| format!("failed to create directory `{}`", parent.display()))?;
     }
     fs::write(path, content).with_context(|| format!("failed to write `{}`", path.display()))
-}
-
-fn render_codex_skill() -> String {
-    r#"---
-name: cantus-context
-description: Load bounded Cantus architecture invariants before editing files and verify boundaries with `cantus check --strict`.
----
-
-# Cantus Context & Check Wiring (Codex)
-
-Codex uses skill-driven discovery under `.agents/skills/` rather than a PreToolUse hook.
-
-1. Before modifying any file `<path>`, run:
-   ```bash
-   cantus context --for-path <path> --format hook
-   ```
-2. If you need full contract details referenced in the hook output, run:
-   ```bash
-   cantus show <CONTRACT_ID>
-   ```
-3. Before finishing changes, verify truth & module boundaries:
-   ```bash
-   cantus check --strict
-   ```
-"#
-    .to_string()
 }

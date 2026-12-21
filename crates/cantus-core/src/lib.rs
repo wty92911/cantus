@@ -15,11 +15,10 @@ pub use context::{
 pub use error::CoreError;
 pub use schema::{
     CantusManifest, ContractDef, DEFAULT_MAX_CODE_BLOCK_LINES, DEFAULT_MAX_DOC_LINES,
-    ImportRuleDef, ModuleDef, PatternRuleDef, ProjectConfig, TopicDef, VerifierDef,
-    normalize_extension,
+    ImportRuleDef, ModuleDef, PatternRuleDef, ProjectConfig, VerifierDef, normalize_extension,
 };
 pub use taste::{
-    TasteEntry, TasteRule, TasteSource, merge_taste_rules, next_rule_id, parse_taste_md,
+    TasteRule, TasteSource, merge_taste_rules, next_rule_id, parse_taste_md,
     parse_taste_md_with_source, render_taste_md,
 };
 pub use validate::{

@@ -2,44 +2,21 @@
 #
 # 一份文件统一声明三件事：
 #   1. 活契约树与精确路径绑定（只存读代码推不出的不变量、边界与非显然取舍）
-#   2. 模块依赖拓扑与符号导入作用域门禁（静态校验，CI 锁边）
-#   3. 机器可跑验收判据（Verifier）与工程偏好入口
-#
-# 原则：
-#   - 精确文件或以 `/` 结尾的目录前缀，不使用脆弱 glob；路径不存在即报错。
-#   - 每个 topic 在全仓只能有一个 owner 文档，防止多头矛盾。
-#   - watch_roots 覆盖 `crates/`，契约仅精确绑定已登记的三个 crate，
-#     任何新增未登记目录都会被 `cantus check --strict` 以退出码 2 拦截。
+#   2. 模块依赖拓扑、导入隔离与跨语言静态模式禁令（CI 静态锁边）
+#   3. 机器可跑验收判据（Verifier：`cantus verify` 单一执行源）
 
 version = 1
 
 [project]
 name = "cantus"
-description = "Git 原生、零 LLM 依赖的工程真值图谱、前置调研门禁、编辑前 Hook 注入与人类项目总览 CLI。"
+description = "Git 原生、零 LLM 依赖的工程真值图谱、跨语言静态门禁、编辑前 Hook 注入与终端总览 CLI。"
 taste_file = ".cantus/taste.md"
-taste_db = ".cantus/taste.db"
-vendors_dir = ".vendors"
 watch_roots = ["crates/"]
 max_doc_lines = 250
 max_code_block_lines = 40
 
 # ---------------------------------------------------------------------------
-# 一、主题词表（先声明后被 contract 引用，保证唯一权威）
-# ---------------------------------------------------------------------------
-[[topic]]
-id = "cantus-architecture"
-aka = ["总体架构", "边界", "不变量", "CLI 契约", "cadre 集成"]
-
-[[topic]]
-id = "cantus-core-engine"
-aka = ["校验引擎", "上下文编译器", "依赖门禁", "文档质量检查"]
-
-[[topic]]
-id = "cantus-human-view-and-taste"
-aka = ["人类总览", "可视化", "偏好账本", "taste 飞轮"]
-
-# ---------------------------------------------------------------------------
-# 二、父子活契约树与精确路径绑定（Hook 自动按层级召回 ≤20 行）
+# 一、父子活契约树与精确路径绑定（Hook 自动按层级召回 ≤20 行）
 # ---------------------------------------------------------------------------
 [[contract]]
 id = "CANTUS-00"
@@ -49,12 +26,12 @@ paths = [
   "cantus.toml",
   "crates/cantus-cli/",
 ]
-summary = "Cantus 是零 LLM 依赖、Git 原生的工程真值与前置调研 CLI，不碰 runner/worktree 调度，与 cadre 通过 JSON CLI 正交组合。"
+summary = "Cantus 是零 LLM 依赖、纯 Rust 2-crate 的工程真值与静态门禁 CLI，不碰 runner/worktree 调度，与宿主通过 JSON CLI 正交组合。"
 invariants = [
-  "内核 100% 确定性、离线、零 LLM API 调用，不引入网络或模型 SDK 依赖。",
+  "内核 100% 确定性、离线、零 LLM API 与零 C 数据库依赖，不引入网络或模型 SDK。",
   "所有路径绑定必须精确匹配现有文件或 `/` 结尾目录，禁用 glob 与路径穿越。",
-  "每个 topic 全仓仅允许一个 owner；历史归 Git，当前树只保留现行真值。",
-  "核心库 crate 强制 `#![forbid(unsafe_code)]`，错误使用 thiserror，禁止生产代码 unwrap/expect/panic。",
+  "每个 `owns` 主题全仓仅允许一个 owner；历史归 Git，当前树只保留现行真值。",
+  "所有 crate 强制 `#![forbid(unsafe_code)]`，错误用 thiserror/anyhow，禁止生产代码 unwrap/expect/panic。",
 ]
 
 [[contract]]
@@ -65,30 +42,14 @@ owns = ["cantus-core-engine"]
 paths = [
   "crates/cantus-core/",
 ]
-summary = "纯内存校验引擎与精简上下文编译器：零 IO 副作用，负责路径/契约树/模块拓扑/文档质量检查与 ≤20 行 Hook 预算裁剪。"
+summary = "纯内存校验引擎与精简上下文编译器：零 IO 副作用，负责路径/契约树/模块拓扑/跨语言模式/调研卡片检查与 ≤20 行 Hook 预算裁剪。"
 invariants = [
-  "cantus-core 保持零文件系统、零子进程、零数据库依赖，全部校验算法可纯内存测试。",
+  "cantus-core 保持零文件系统、零子进程、零网络依赖，全部校验算法可纯内存测试。",
   "Hook 紧凑输出严格不超过 20 行与 1,536 字节（含换行），命中子契约时用 1 行带出父契约摘要。",
 ]
 
-[[contract]]
-id = "CANTUS-02"
-parent = "CANTUS-00"
-depends_on = ["CANTUS-01"]
-path = "docs/02-human-overview-and-taste.md"
-owns = ["cantus-human-view-and-taste"]
-paths = [
-  "crates/cantus-taste/",
-  "crates/cantus-cli/src/commands/view.rs",
-]
-summary = "人类视角项目总览（cantus map / view 单文件静态 HTML）与 SQLite 并发安全的偏好账本（cantus taste）。"
-invariants = [
-  "cantus view 生成零服务器、零 CDN 的单文件响应式 HTML，所有动态文本强制 HTML 转义防 XSS。",
-  "cantus-taste 独占 rusqlite，promote 全程在 SQLite BEGIN IMMEDIATE 跨进程写锁内完成，避免丢规则。",
-]
-
 # ---------------------------------------------------------------------------
-# 三、模块依赖拓扑（单向无环，CI 静态校验）
+# 二、模块依赖拓扑与静态禁令（单向无环，CI 静态校验）
 # ---------------------------------------------------------------------------
 [[module]]
 name = "cantus-core"
@@ -97,31 +58,17 @@ role = "domain"
 allow_deps = []
 
 [[module]]
-name = "cantus-taste"
-path = "crates/cantus-taste/"
-role = "storage"
-allow_deps = ["cantus-core"]
-
-[[module]]
 name = "cantus-cli"
 path = "crates/cantus-cli/"
 role = "app"
-allow_deps = ["cantus-core", "cantus-taste"]
-
-# 符号与包级导入隔离规则
-[[import_rule]]
-name = "sqlite-only-in-taste"
-symbols = ["rusqlite"]
-allowed_paths = ["crates/cantus-taste/"]
-reason = "SQLite 持久化驱动仅允许出现在 cantus-taste，领域校验层 cantus-core 必须保持纯内存无 IO 副作用。"
+allow_deps = ["cantus-core"]
 
 [[import_rule]]
-name = "no-http-or-llm-clients-in-kernel"
-symbols = ["reqwest", "hyper", "async_openai", "anthropic"]
+name = "no-http-llm-or-db-in-kernel"
+symbols = ["reqwest", "hyper", "async_openai", "anthropic", "rusqlite"]
 allowed_paths = []
-reason = "Cantus 内核保持零网络与零 LLM 依赖；外部协作通过标准 CLI JSON 与宿主 Agent 完成。"
+reason = "Cantus 保持零网络、零 LLM、零 C 数据库依赖的纯 Rust 单二进制内核。"
 
-# 跨语言静态源码模式禁令（纯内存扫描，可由高频 taste 规则直接晋升）
 [[pattern_rule]]
 name = "no-io-in-cantus-core"
 paths = ["crates/cantus-core/"]
@@ -131,7 +78,7 @@ allowed_paths = []
 reason = "cantus-core 必须保持纯内存零文件系统与零子进程依赖。"
 
 # ---------------------------------------------------------------------------
-# 四、机器可跑验收判据（Verifier：由 `cantus verify` 一键顺序执行，与 cadre VER-9 直接对接）
+# 三、机器可跑验收判据（Verifier：由 `cantus verify` 一键顺序执行）
 # ---------------------------------------------------------------------------
 [[verifier]]
 id = "rust-gates"
@@ -141,9 +88,4 @@ required = true
 [[verifier]]
 id = "self-check"
 cmd = "cargo run --quiet -p cantus-cli -- check --strict"
-required = true
-
-[[verifier]]
-id = "research-verify"
-cmd = "cargo run --quiet -p cantus-cli -- research verify docs/research/spike-hook-latency.md"
 required = true

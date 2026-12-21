@@ -501,9 +501,6 @@ version = 1
 name = "cantus"
 watch_roots = ["crates/"]
 
-[[topic]]
-id = "m0"
-
 [[contract]]
 id = "CANTUS-00"
 path = "docs/00.md"

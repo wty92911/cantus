@@ -28,25 +28,40 @@ pub fn build_repo_snapshot(
     base_sha: Option<&str>,
 ) -> Result<RepoSnapshot> {
     let mut snapshot = RepoSnapshot::default();
-
-    let ignored_rel_dirs = build_ignored_rel_dirs(manifest);
-    let ignored_file_prefixes = build_ignored_file_prefixes(manifest);
     let scan_extensions = build_scan_extensions(manifest);
 
-    walk_repo(
-        root,
-        root,
-        &ignored_rel_dirs,
-        &ignored_file_prefixes,
-        &scan_extensions,
-        &mut snapshot,
-    )?;
+    walk_repo(root, root, &scan_extensions, &mut snapshot)?;
 
     snapshot.module_edges = extract_rust_module_edges(root, manifest);
     snapshot.contract_docs = load_contract_docs(root, manifest);
+    snapshot.research_docs = load_research_docs(root);
     snapshot.changed_files = collect_changed_files(root, base_sha)?;
 
     Ok(snapshot)
+}
+
+fn load_research_docs(root: &Path) -> std::collections::BTreeMap<String, String> {
+    let mut docs = std::collections::BTreeMap::new();
+    let dir = root.join("docs/research");
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return docs;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(".md") {
+            continue;
+        }
+        if let Ok(content) = fs::read_to_string(&path) {
+            docs.insert(format!("docs/research/{name}"), content);
+        }
+    }
+    docs
 }
 
 fn load_contract_docs(
@@ -71,25 +86,6 @@ fn load_contract_docs(
     docs
 }
 
-fn build_ignored_rel_dirs(manifest: &CantusManifest) -> HashSet<String> {
-    let mut set = HashSet::new();
-    let vendors = normalize_rel_path(&manifest.project.vendors_dir);
-    let vendors_trimmed = vendors.trim_end_matches('/');
-    if !vendors_trimmed.is_empty() {
-        set.insert(vendors_trimmed.to_string());
-    }
-    set
-}
-
-fn build_ignored_file_prefixes(manifest: &CantusManifest) -> Vec<String> {
-    let mut prefixes = vec![".cantus/taste.db".to_string()];
-    let taste_db = normalize_rel_path(&manifest.project.taste_db);
-    if !taste_db.is_empty() && !prefixes.iter().any(|p| p == &taste_db) {
-        prefixes.push(taste_db);
-    }
-    prefixes
-}
-
 fn build_scan_extensions(manifest: &CantusManifest) -> HashSet<String> {
     let mut exts: HashSet<String> = SOURCE_EXTENSIONS.iter().map(|s| (*s).to_string()).collect();
     for rule in &manifest.pattern_rule {
@@ -105,8 +101,6 @@ fn build_scan_extensions(manifest: &CantusManifest) -> HashSet<String> {
 fn walk_repo(
     root: &Path,
     dir: &Path,
-    ignored_rel_dirs: &HashSet<String>,
-    ignored_file_prefixes: &[String],
     scan_extensions: &HashSet<String>,
     snapshot: &mut RepoSnapshot,
 ) -> Result<()> {
@@ -143,22 +137,12 @@ fn walk_repo(
         };
 
         if file_type.is_dir() {
-            if IGNORED_DIRS.contains(&file_name_str.as_ref()) || ignored_rel_dirs.contains(&rel) {
+            if IGNORED_DIRS.contains(&file_name_str.as_ref()) {
                 continue;
             }
             snapshot.existing_dirs.insert(format!("{rel}/"));
-            walk_repo(
-                root,
-                &path,
-                ignored_rel_dirs,
-                ignored_file_prefixes,
-                scan_extensions,
-                snapshot,
-            )?;
+            walk_repo(root, &path, scan_extensions, snapshot)?;
         } else if file_type.is_file() {
-            if ignored_file_prefixes.iter().any(|p| rel.starts_with(p)) {
-                continue;
-            }
             snapshot.existing_files.insert(rel.clone());
 
             if is_scannable_source(&path, scan_extensions)
