@@ -1,5 +1,4 @@
-//! `cantus init` — idempotently scaffold `cantus.toml`, `.cantus/taste.md`, and `docs/00-cantus.md`
-//! in either `team` (default full governance) or `solo` (lightweight starter) profile.
+//! `cantus init` — idempotently scaffold `cantus.toml`, `.cantus/taste.md`, and `docs/00-cantus.md`.
 
 use std::fs;
 use std::path::Path;
@@ -7,28 +6,9 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result};
 use cantus_core::{TasteRule, render_taste_md};
-use clap::{Args, ValueEnum};
+use clap::Args;
 
 use crate::workspace::MANIFEST_FILE;
-
-/// Governance profile selected during `cantus init`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
-pub enum InitProfile {
-    /// Lightweight single-developer starter (no `watch_roots` gate or `.agents/skills/` until opted in).
-    Solo,
-    /// Full multi-agent / team governance skeleton with universal skills (default).
-    #[default]
-    Team,
-}
-
-impl InitProfile {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Solo => "solo",
-            Self::Team => "team",
-        }
-    }
-}
 
 /// Arguments for `cantus init`.
 #[derive(Debug, Args)]
@@ -36,10 +16,6 @@ pub struct InitArgs {
     /// Project name written into `cantus.toml` (defaults to the root directory name).
     #[arg(long, value_name = "NAME")]
     pub name: Option<String>,
-
-    /// Governance profile (`solo` for lightweight 0->1 prototyping, `team` for full multi-agent setup).
-    #[arg(long, value_enum, default_value_t = InitProfile::Team)]
-    pub profile: InitProfile,
 
     /// Overwrite an existing `cantus.toml`.
     #[arg(long)]
@@ -70,7 +46,7 @@ pub fn run(root: &Path, args: &InitArgs) -> Result<ExitCode> {
         println!("skipped  {MANIFEST_FILE} (already exists; pass --force to overwrite)");
     } else {
         let existed = manifest_path.exists();
-        let manifest_content = render_starter_manifest(root, &project_name, args.profile);
+        let manifest_content = render_starter_manifest(root, &project_name);
         fs::write(&manifest_path, manifest_content)
             .with_context(|| format!("failed to write `{}`", manifest_path.display()))?;
         println!(
@@ -87,11 +63,8 @@ pub fn run(root: &Path, args: &InitArgs) -> Result<ExitCode> {
             fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create `{}`", parent.display()))?;
         }
-        let taste_content = match args.profile {
-            InitProfile::Solo => render_taste_md(&[]),
-            InitProfile::Team => render_taste_md(&starter_taste_rules()),
-        };
-        fs::write(&taste_path, taste_content)
+        let starter_rules = starter_taste_rules();
+        fs::write(&taste_path, render_taste_md(&starter_rules))
             .with_context(|| format!("failed to write `{}`", taste_path.display()))?;
         println!("created  .cantus/taste.md");
     }
@@ -109,23 +82,17 @@ pub fn run(root: &Path, args: &InitArgs) -> Result<ExitCode> {
         println!("created  docs/00-cantus.md");
     }
 
-    // 4. In `team` profile, install the 4 universal skills into `.agents/skills/` without overwriting.
-    if args.profile == InitProfile::Team {
-        let installed_skills = crate::commands::hook::sync_embedded_skills(root, false)?;
-        for rel in &installed_skills {
-            println!("created  {rel}");
-        }
+    // 4. Install the 4 universal skills into `.agents/skills/` without overwriting existing files.
+    let installed_skills = crate::commands::hook::sync_embedded_skills(root, false)?;
+    for rel in &installed_skills {
+        println!("created  {rel}");
     }
 
-    println!(
-        "cantus initialized in {} (profile: {})",
-        root.display(),
-        args.profile.as_str()
-    );
+    println!("cantus initialized in {}", root.display());
     Ok(ExitCode::SUCCESS)
 }
 
-fn render_starter_manifest(root: &Path, project_name: &str, profile: InitProfile) -> String {
+fn render_starter_manifest(root: &Path, project_name: &str) -> String {
     let mut detected_dirs = Vec::new();
     for candidate in ["crates", "src"] {
         if root.join(candidate).is_dir() {
@@ -146,26 +113,18 @@ fn render_starter_manifest(root: &Path, project_name: &str, profile: InitProfile
         .collect::<Vec<_>>()
         .join(", ");
 
-    let project_extra = match profile {
-        InitProfile::Solo => {
-            format!(
-                "# Upgrade anytime by enabling strict watch_roots:\n# watch_roots = [{watch_roots_toml}]"
-            )
-        }
-        InitProfile::Team => format!(
-            "taste_file = \".cantus/taste.md\"\ntaste_db = \".cantus/taste.db\"\nvendors_dir = \".vendors\"\nwatch_roots = [{watch_roots_toml}]"
-        ),
-    };
-
     format!(
-        r#"# Cantus engineering truth manifest (Schema v1 · {profile} profile)
+        r#"# Cantus engineering truth manifest (Schema v1)
 # Bind live contracts to exact files or `/` directory prefixes (no globs).
 
 version = 1
 
 [project]
 name = {escaped_name}
-{project_extra}
+taste_file = ".cantus/taste.md"
+taste_db = ".cantus/taste.db"
+vendors_dir = ".vendors"
+watch_roots = [{watch_roots_toml}]
 
 [[topic]]
 id = "architecture"
@@ -184,8 +143,7 @@ invariants = [
   "Every topic has exactly one owning contract across the repository.",
   "Keep architecture boundaries verifiable by deterministic static checks.",
 ]
-"#,
-        profile = profile.as_str(),
+"#
     )
 }
 

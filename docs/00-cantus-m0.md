@@ -58,7 +58,7 @@
 
 | 命令 | 定位 | 退出码 / 输出契约 | 与 `cadre` 的咬合点 |
 |---|---|---|---|
-| `cantus init [--name] [--profile solo\|team] [--force]` | 幂等初始化治理骨架；`team`（默认）含完整骨架与 4 套技能，`solo` 精简低仪式感且可平滑升级 | 幂等，不覆盖已有文件 | 新建项目起步 |
+| `cantus init [--name] [--force]` | 幂等初始化 `cantus.toml`、`.cantus/taste.md`、`docs/00-cantus.md` 与 4 套通用技能 | 幂等，不覆盖已有文件 | 新建项目起步 |
 | `cantus check [--base <ref>] [--strict] [--json]` | 全量/增量契约校验 + 拓扑/导入/跨语言 `pattern_rule` 门禁 + `contract_drift` 软提醒 + `unmapped_changes` | 通过 `0`；存在硬错误 `1`；`--strict` 存在未映射变动 `2` | 直接挂入 `cadre` 的 `VER-9` 凭证命令 |
 | `cantus verify [--only <id>] [--required-only] [--json]` | 按顺序执行 `cantus.toml` 中的 `[[verifier]]` 并输出结构化耗时与状态 | 所有必选 verifier 通过 `0`；任一 `required = true` 失败 `1` | 单一验收命令源 |
 | `cantus context [--for-path <p>] [--stdin-hook] [--format hook\|json] [--hook-host plain\|claude\|cursor] [--no-global]` | 精确召回治理该路径的契约摘要、不变量、依赖/模式禁令与合并偏好规则 | `plain` ≤ 20 行 / ≤ 1536 字节；`claude`/`cursor` 输出宿主标准 JSON 注入字段；未命中静默 | ① 接编辑前 Hook；② 喂给 `cadre-packet` 交接包 |

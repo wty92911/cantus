@@ -27,9 +27,8 @@
 ```bash
 cargo install --path crates/cantus-cli
 
-# 1. 初始化治理骨架（单人 0->1 起步可用 --profile solo，团队/多 Agent 默认 team）
-cantus init --profile solo
-# 或完整骨架：cantus init
+# 1. 初始化 cantus.toml、.cantus/taste.md、docs/00-cantus.md 与 4 套通用技能
+cantus init
 
 # 2. 按宿主安装编辑前自动约束注入 Hook（Claude Code / Cursor / Codex）
 cantus hook install --host claude
